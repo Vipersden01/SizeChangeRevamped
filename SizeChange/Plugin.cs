@@ -1,15 +1,11 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Net.Sockets;
-using System.Net;
-using System.Threading;
 using Dalamud.Game.Command;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin.Services;
+using SizeChange.Sync;
 using SizeChange.Windows;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
@@ -18,6 +14,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Utility;
 
 namespace SizeChange;
 
@@ -25,11 +22,6 @@ struct SCCharacterState {
     public float PlayerScale;
     public float PreviousScale;
     public bool Syncing;
-}
-
-struct SCContentIDScale {
-    public ulong ContentId;
-    public float Scale;
 }
 
 public sealed class Plugin : IDalamudPlugin
@@ -49,45 +41,29 @@ public sealed class Plugin : IDalamudPlugin
     private const string CommandName_Speed = "/speed";
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
-    private const int MS_PER_FRAME = 33;
-    private const int MAX_ADJ_PLAYERS = 99;
-    private const int MAX_RESPONSE_COUNT = 5400;
-    private const int SIZE_VERSION = sizeof(ushort);
-    private const int SIZE_SCALE = sizeof(float);
-    private const int SIZE_CONTENTID = sizeof(ulong);
-    private const int SIZE_SEQ = sizeof(uint);
-    private const int SIZE_HANDLE = sizeof(ushort);
-    private const ushort VERSION = 1;
 
     public Configuration Configuration { get; init; }
     private ConfigWindow ConfigWindow { get; init; }
+    public SyncClient Sync { get; private set; } = null!;
 
     public readonly WindowSystem WindowSystem = new("SizeChange");
-    private ulong[] AdjacentPlayerContentIds = new ulong[MAX_ADJ_PLAYERS];
-    private ConcurrentQueue<SCContentIDScale[]> CharacterUpdates = new ConcurrentQueue<SCContentIDScale[]>();
     private Dictionary<ulong, SCCharacterState> ContentIdToCharacterScaleMap = new Dictionary<ulong, SCCharacterState>();
 
-    private UdpClient udpClient;
-    private Thread udpSendThread;
-    private Thread udpReceiveThread;
-    private Stopwatch sendTimer;
-    private ulong localContentId = 0;
-    private volatile bool syncing = true;
     private volatile float localScale;
-    private volatile ushort userHandle;
 
-    private readonly Stopwatch lastVerifiedReply = Stopwatch.StartNew();
-    private const int ReplyTimeoutMs = 30_000;
     private uint lastTerritoryType = 0;
     private uint lastInstance = 0;
     private Random rnd = new Random();
 
     public Plugin()
     {
-        Framework.Update += OnFrameworkUpdate;
-        
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        
+        Sync = new SyncClient(Configuration.SyncApiBase, PluginInterface.GetPluginConfigDirectory(), message => Logger.Warning("{Message}", message));
+        Sync.SetEnabled(Configuration.Sync);
+
+        Framework.Update += OnFrameworkUpdate;
+        ClientState.Logout += OnLogout;
+
         ConfigWindow = new ConfigWindow(this);
 
         WindowSystem.AddWindow(ConfigWindow);
@@ -122,159 +98,14 @@ public sealed class Plugin : IDalamudPlugin
         
         PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
         PluginInterface.UiBuilder.OpenMainUi += ToggleConfigUi;
-
-        udpClient = new UdpClient("sc.rpg.town", 7878);
-        udpSendThread = new Thread(SendRemoteData);
-        udpSendThread.IsBackground = true;
-        udpReceiveThread = new Thread(ReceiveRemoteData);
-        udpReceiveThread.IsBackground = true;
-        sendTimer = Stopwatch.StartNew();
-        syncing = true;
-        udpSendThread.Start();
-        udpReceiveThread.Start();
     }
 
-    public void ReceiveRemoteData()
-    {
-        byte[] buf = new byte[MAX_RESPONSE_COUNT*(SIZE_CONTENTID+SIZE_SCALE)+SIZE_SEQ+SIZE_VERSION+SIZE_HANDLE];
-   
-        uint lastSeq = 0;
-
-        while (syncing)
-        {
-            try{
-                if (!Configuration.Sync) { Thread.Sleep(100); continue; }
-
-                int len;
-                int offset = 0;
-                try
-                {
-                    len = udpClient.Client.Receive(buf);
-                }
-                catch (SocketException ex) 
-                {
-                    Logger.Error(ex.Message); 
-                    udpClient.Close();
-                    udpClient = new UdpClient("sc.rpg.town", 7878);
-                    userHandle = 0;
-                    continue; 
-                }
-                if(len < SIZE_CONTENTID+SIZE_SCALE+SIZE_SEQ+SIZE_VERSION+SIZE_HANDLE)
-                {
-                    Logger.Warning("Short packet received: {len}{buf}", len, buf);
-                    continue;
-                }
-
-                ushort incomingVersion = BitConverter.ToUInt16(buf, offset);
-                offset+= SIZE_VERSION;
-                if(incomingVersion != VERSION)
-                {
-                    Logger.Error("Expected version 1 got {incomingVersion}", incomingVersion);
-                    continue;
-                }
-                ushort incomingHandle = BitConverter.ToUInt16(buf, offset);
-                offset += SIZE_HANDLE;
-                if(incomingHandle == 0)
-                {
-                    Logger.Error("Expected nonzero handle got 0");
-                    continue;
-                }
-                userHandle = incomingHandle;
-                uint incomingPacketSeq = BitConverter.ToUInt32(buf, offset);
-                offset += SIZE_SEQ;
-                if(incomingPacketSeq > lastSeq)
-                {
-                    lastSeq = incomingPacketSeq;
-                }
-                else
-                {
-                    Logger.Info("Out of order packet received seq: {incomingPacketSeq}. Skipping.", incomingPacketSeq);
-                    continue;
-                }
-                int numScales = (len - SIZE_VERSION - SIZE_SEQ)/(SIZE_SCALE+SIZE_CONTENTID);
-                int scaleMapOffset = offset;
-                SCContentIDScale[] scaleMapping = new SCContentIDScale[numScales];
-                //TODO: Change this to a block copy once you've worked out how the struct layout works, if this turns out to suck for performance
-                //Or to avoid bothering with struct layout just have two arrays - one for scale floats and one for contentids
-                for (int i = 0; i < numScales; i++)
-                {
-                    scaleMapping[i].ContentId = BitConverter.ToUInt64(buf, offset+i*(SIZE_SCALE+SIZE_CONTENTID));
-                    scaleMapping[i].Scale = BitConverter.ToSingle(buf, offset+i*(SIZE_SCALE+SIZE_CONTENTID)+SIZE_CONTENTID);
-                    //Logger.Info("ContentID {ContentId} has scale {Scale}", scaleMapping[i].ContentId, scaleMapping[i].Scale);
-                    //Logger.Info("numScales is {numScales}", numScales);
-                }
-
-                CharacterUpdates.Enqueue(scaleMapping);
-            }
-            catch (ObjectDisposedException) { }
-            catch (Exception ex) { Logger.Warning("receive thread: {msg}", ex.Message); }
-        }
-
-    }
-
-    public void SendRemoteData()
-    {
-        int len = SIZE_VERSION + SIZE_HANDLE + SIZE_SEQ + SIZE_SCALE + SIZE_CONTENTID;
-        byte[] pkt = new byte[len];
-        while (localContentId == 0L && syncing) 
-        {
-            //Logger.Info("Waiting for localContentId to not be 0");
-            Thread.Sleep(100);
-        }
-        if (!syncing) 
-        {
-            Logger.Warning("Not syncing.");
-            return;
-        }
-        uint seq = 0;
-        uint offset = 0;
-
-        byte[] ver = BitConverter.GetBytes(VERSION);
-        ver.CopyTo(pkt, 0);
-
-        while (syncing)
-        {
-            try
-            {
-                offset = SIZE_VERSION;
-                if (!Configuration.Sync) { Thread.Sleep(100); continue; }
-
-                byte[] handleBytes = BitConverter.GetBytes(userHandle);
-                handleBytes.CopyTo(pkt, offset);
-                offset += SIZE_HANDLE;
-
-                byte[] seqBytes = BitConverter.GetBytes(seq);
-                seq++;
-                seqBytes.CopyTo(pkt, offset);
-                offset += SIZE_SEQ;
-
-                byte[] contentIdBytes = BitConverter.GetBytes(localContentId);
-                contentIdBytes.CopyTo(pkt, offset);
-                offset += SIZE_CONTENTID;
-
-                byte[] scaleBytes = BitConverter.GetBytes(localScale);
-                scaleBytes.CopyTo(pkt, offset);
-
-                //Logger.Info("Sending packet with length {len} scale is {localScale} just FYI", len, localScale);
-                udpClient.Send(pkt, len);
-
-                int sleepTime = MS_PER_FRAME - (int)sendTimer.ElapsedMilliseconds;
-                sendTimer.Restart();
-                if (sleepTime > 0) Thread.Sleep(sleepTime);
-            }
-            catch (ObjectDisposedException ex) { Logger.Warning(ex.Message); }
-            catch (SocketException ex) { Logger.Warning(ex.Message); }
-            catch (Exception ex) { Logger.Warning("send thread: {msg}", ex.Message); }
-        }
-
-    }
+    private void OnLogout(int type, int code) => Sync.NotifyLoggedOut();
 
     public void Dispose()
     {
-        syncing = false;
-        udpClient.Close();
-        udpReceiveThread.Join(1000);
-        udpSendThread.Join(1000);
+        ClientState.Logout -= OnLogout;
+        Sync.Dispose();
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
         
@@ -415,16 +246,25 @@ public sealed class Plugin : IDalamudPlugin
         uint currentInstance = ClientState.Instance;
 
         ulong localId = ((Character*)player.Address)->ContentId;
-        while(CharacterUpdates.TryDequeue(out SCContentIDScale[]? scaleMapping))
+        var contentByCharId = new Dictionary<ulong, ulong>();
+        foreach (var listed in ObjectTable.PlayerObjects)
         {
-            foreach (SCContentIDScale scaleTuple in scaleMapping)
+            if (listed == null) continue;
+            ulong listedId = ((Character*)listed.Address)->ContentId;
+            contentByCharId[CharacterId.FromContentId(listedId)] = listedId;
+        }
+
+        while (Sync.Updates.TryDequeue(out SyncProtocol.ScaleEntry[]? scaleMapping))
+        {
+            foreach (var scaleTuple in scaleMapping)
             {
-                if(localId == scaleTuple.ContentId) continue;
-                if (!ContentIdToCharacterScaleMap.TryGetValue(scaleTuple.ContentId, out var charState))
+                if (!contentByCharId.TryGetValue(scaleTuple.CharId, out var contentId)) continue;
+                if (localId == contentId) continue;
+                if (!ContentIdToCharacterScaleMap.TryGetValue(contentId, out var charState))
                     charState = new SCCharacterState { PreviousScale = 1.0f };
                 charState.PlayerScale = scaleTuple.Scale;
                 charState.Syncing = true;
-                ContentIdToCharacterScaleMap[scaleTuple.ContentId] = charState;
+                ContentIdToCharacterScaleMap[contentId] = charState;
             }
         }
 
@@ -454,6 +294,13 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             AdjustScale((Character*)actor.Address, Configuration.GrowFromDamage, disable || (!isLocalPlayer && !Configuration.AlterAnyone), isLocalPlayer);
+            if (isLocalPlayer && actor is IPlayerCharacter pc)
+            {
+                float scaleNow = 1f;
+                if (ContentIdToCharacterScaleMap.TryGetValue(actorContentId, out var synced))
+                    scaleNow = synced.PreviousScale;
+                Sync.SetLocal(actorContentId, pc.Name.TextValue, HomeWorldName(pc), scaleNow);
+            }
         }
 
         //So this is real stupid but it should work. The functionality of this plugin requires that it update after anything else that might set the scale
@@ -528,11 +375,22 @@ public sealed class Plugin : IDalamudPlugin
             }*/
             if(isLocalPlayer)
             {
-                localContentId = actor->ContentId;
                 localScale = charState.PreviousScale;
             }
         }
     }
     
     public void ToggleConfigUi() => ConfigWindow.Toggle();
+
+    private static string HomeWorldName(IPlayerCharacter player)
+    {
+        try
+        {
+            return player.HomeWorld.Value.Name.ExtractText().Trim();
+        }
+        catch
+        {
+            return "";
+        }
+    }
 }

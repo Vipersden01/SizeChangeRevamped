@@ -8,4 +8,7 @@
     <IsPackable>false</IsPackable>
     <RootNamespace>SizeChange</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SizeChange.Protocol\SizeChange.Protocol.csproj" />
+  </ItemGroup>
 </Project>
