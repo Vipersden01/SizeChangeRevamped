@@ -5,7 +5,7 @@
     <AssemblyVersion>2.0.0.0</AssemblyVersion>
     <FileVersion>2.0.0.0</FileVersion>
     <Description>Changes size of characters based on how much health they have!</Description>
-    <PackageProjectUrl>https://github.com/Vipersden01/SizeChange</PackageProjectUrl>
+    <PackageProjectUrl>https://github.com/Vipersden01/SizeChangeRevamped</PackageProjectUrl>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
     <IsPackable>false</IsPackable>
     <RootNamespace>SizeChange</RootNamespace>

@@ -5,6 +5,9 @@ on:
     tags:
       - testing_*
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -29,6 +32,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           project: SizeChangeRevamped
           version: ${{ github.ref_name }}
+          prerelease: true
       - name: Update repo.json
         uses: ./.github/actions/update-repo
         with:

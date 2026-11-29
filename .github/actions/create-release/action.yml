@@ -12,28 +12,22 @@ inputs:
     description: 'The version written to the assembly.'
     type: string
     required: true
+  prerelease:
+    description: "Whether to mark the release as a prerelease."
+    type: bool
+    required: false
+    default: false
     
 runs:
   using: "composite"
   steps:
     - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
+      shell: pwsh
       env:
-        GITHUB_TOKEN: ${{ inputs.token }}
-      with:
-        tag_name: ${{ inputs.version }}
-        release_name: ${{ inputs.project }} ${{ inputs.version }}
-        draft: false
-        prerelease: false
-        
-    - name: Upload Release Assets
-      id: upload-release-assets
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ inputs.token }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./${{ inputs.project }}.zip
-        asset_name: ${{ inputs.project }}.zip
-        asset_content_type: application/zip
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        $flags = @()
+        if ([System.Convert]::ToBoolean("${{ inputs.prerelease }}")) { $flags += '--prerelease' }
+        gh release create "${{ inputs.version }}" "./${{ inputs.project }}.zip" --title "${{ inputs.project }} ${{ inputs.version }}" --verify-tag @flags
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
