@@ -1,4 +1,7 @@
-Plugin for ffxiv that scales character models based on their health. Based on Shrinkage by mikelosx - https://github.com/mikelosx/Shrinkage
+Plugin for ffxiv that scales character models based on various gimmicks, smoothly and syncced!
+
+Based on Shrinkage by mikelosx - https://github.com/mikelosx/Shrinkage
+Also based off the original SizeChange https://github.com/InsubstantialCoder/SizeChange <3
 
 There are slash commands now!
 /scr opens the config window.
