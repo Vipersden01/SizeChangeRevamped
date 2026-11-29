@@ -1,5 +1,6 @@
 ﻿using Dalamud.Configuration;
 using System;
+using System.Collections.Generic;
 
 namespace SizeChange;
 
@@ -19,7 +20,9 @@ public class Configuration : IPluginConfiguration
     public bool Enable { get; set; } = true;
     public bool GrowFromDamage { get; set; } = false;
     public bool Sync { get; set; } = false;
-    public string SyncApiBase { get; set; } = "https://sc.rpg.town";
+    public string SyncApiBase { get; set; } = "https://sizechange.stream";
+    public string LastSeenChangelog { get; set; } = "";
+    public Dictionary<string, string> KnownCharacters { get; set; } = new();
     
     public void Save()
     {

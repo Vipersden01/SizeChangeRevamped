@@ -1,20 +1,20 @@
 [
   {
-    "Author": "InsubstantialCoder",
-    "Name": "SizeChange",
-    "Description": "SizeChange",
-    "InternalName": "SizeChange",
-    "AssemblyVersion": "1.4.2.5",
-    "TestingAssemblyVersion": "1.4.2.5",
+    "Author": "Vipersden01",
+    "Name": "Size Change Revamped",
+    "Description": "Size Change Revamped",
+    "InternalName": "SizeChangeRevamped",
+    "AssemblyVersion": "2.0.0.0",
+    "TestingAssemblyVersion": "2.0.0.0",
     "TestingDalamudApiLevel": 15,
-    "RepoUrl": "https://github.com/InsubstantialCoder/SizeChange",
+    "RepoUrl": "https://github.com/Vipersden01/SizeChange",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "IsHide": "False",
     "IsTestingExclusive": "False",
-    "DownloadLinkInstall": "https://github.com/InsubstantialCoder/SizeChange/releases/download/1.4.2.5/SizeChange.zip",
-    "DownloadLinkTesting": "https://github.com/InsubstantialCoder/SizeChange/releases/download/1.4.2.5/SizeChange.zip",
-    "DownloadLinkUpdate": "https://github.com/InsubstantialCoder/SizeChange/releases/download/1.4.2.5/SizeChange.zip",
-    "IconUrl": "https://raw.githubusercontent.com/InsubstantialCoder/SizeChange/refs/heads/master/SizeChange/images/icon.png"
+    "DownloadLinkInstall": "https://github.com/Vipersden01/SizeChange/releases/download/2.0.0.0/SizeChangeRevamped.zip",
+    "DownloadLinkTesting": "https://github.com/Vipersden01/SizeChange/releases/download/2.0.0.0/SizeChangeRevamped.zip",
+    "DownloadLinkUpdate": "https://github.com/Vipersden01/SizeChange/releases/download/2.0.0.0/SizeChangeRevamped.zip",
+    "IconUrl": "https://raw.githubusercontent.com/Vipersden01/SizeChange/master/SizeChangeRevamped/images/icon.png"
   }
 ]

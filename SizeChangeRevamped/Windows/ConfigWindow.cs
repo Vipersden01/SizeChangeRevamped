@@ -1,0 +1,301 @@
+﻿using System;
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Windowing;
+using SizeChange.Sync;
+
+namespace SizeChange.Windows;
+
+public class ConfigWindow : Window, IDisposable
+{
+    private readonly Plugin plugin;
+    private readonly Configuration configuration;
+    private string importSecret = "";
+    private bool showImport;
+    private bool confirmRotate;
+    public const float MINIMUM_SPEED = 0.00001f;
+    public bool SelectChangelog;
+
+    public ConfigWindow(Plugin plugin) : base("Size Change Revamped")
+    {
+        SizeConstraints = new WindowSizeConstraints
+        {
+            MinimumSize = new Vector2(460, 380),
+            MaximumSize = new Vector2(760, 720),
+        };
+
+        this.plugin = plugin;
+        configuration = plugin.Configuration;
+    }
+
+    public void Dispose() { }
+
+    public override void Draw()
+    {
+        if (!ImGui.BeginTabBar("SizeChangeRevampedTabs"))
+            return;
+
+        if (ImGui.BeginTabItem("General"))
+        {
+            DrawGeneral();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Gimmicks"))
+        {
+            DrawGimmicks();
+            ImGui.EndTabItem();
+        }
+
+        if (configuration.Sync && ImGui.BeginTabItem("Sync"))
+        {
+            plugin.Sync.NotifyOwnedListVisible();
+            DrawSync();
+            ImGui.EndTabItem();
+        }
+
+        var changelogFlags = SelectChangelog ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+        if (ImGui.BeginTabItem("Changelog", changelogFlags))
+        {
+            SelectChangelog = false;
+            DrawChangelog();
+            ImGui.EndTabItem();
+        }
+
+        ImGui.EndTabBar();
+    }
+
+    private void DrawGeneral()
+    {
+        var speed = configuration.Speed * 100f;
+        var sync = configuration.Sync;
+
+        if (ImGui.DragFloat("Speed", ref speed, 0.1f, MINIMUM_SPEED, 25.0f))
+        {
+            speed = Math.Clamp(speed, MINIMUM_SPEED, 25.0f);
+            configuration.Speed = speed / 100f;
+            configuration.Save();
+        }
+
+        if (ImGui.Checkbox("Sync", ref sync))
+        {
+            configuration.Sync = sync;
+            configuration.Save();
+            plugin.Sync.SetEnabled(sync);
+        }
+
+        if (ImGui.Button("Defaults"))
+        {
+            configuration.AlterAnyone = false;
+            configuration.MinScaleMultiplier = 0.1f;
+            configuration.MaxScaleMultiplier = 1.0f;
+            configuration.Speed = 2.0f / 100f;
+            configuration.Enable = true;
+            configuration.OnlyActiveInCombat = false;
+            configuration.GrowFromDamage = false;
+            configuration.Save();
+        }
+
+        ImGui.Text("This plugin is disabled in PVP.");
+    }
+
+    private static bool GimmickHeader(string id, string title, ref bool on)
+    {
+        var changed = ImGui.Checkbox("##" + id, ref on);
+        ImGui.SameLine();
+        ImGui.Text(title);
+        return changed;
+    }
+
+    private void DrawGimmicks()
+    {
+        var enable = configuration.Enable;
+        var alterAnyone = configuration.AlterAnyone;
+        var growFromDamage = configuration.GrowFromDamage;
+        var onlyActiveInCombat = configuration.OnlyActiveInCombat;
+        var minScaleMultiplier = configuration.MinScaleMultiplier;
+        var maxScaleMultiplier = configuration.MaxScaleMultiplier;
+
+        if (GimmickHeader("hpDeterminesSize", "HP Determines Size", ref enable))
+        {
+            configuration.Enable = enable;
+            configuration.Save();
+        }
+
+        ImGui.Indent();
+        ImGui.BeginDisabled(!enable);
+
+        if (ImGui.Checkbox("Grow From Damage", ref growFromDamage))
+        {
+            configuration.GrowFromDamage = growFromDamage;
+            configuration.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled("(grow instead of shrink as HP drops)");
+
+        if (ImGui.DragFloat("Minimum Size Multiplier", ref minScaleMultiplier, 0.01F, 0.01F, 1.00F))
+        {
+            if (minScaleMultiplier > 1.00F) minScaleMultiplier = 1.00F;
+            configuration.MinScaleMultiplier = minScaleMultiplier;
+            configuration.Save();
+        }
+
+        if (growFromDamage && ImGui.DragFloat("Maximum Size Multiplier", ref maxScaleMultiplier, 0.1F, 0.01F, 10.00F))
+        {
+            if (maxScaleMultiplier < 1.00F) maxScaleMultiplier = 1.00F;
+            configuration.MaxScaleMultiplier = maxScaleMultiplier;
+            configuration.Save();
+        }
+
+        if (ImGui.Checkbox("Only Active in Combat", ref onlyActiveInCombat))
+        {
+            configuration.OnlyActiveInCombat = onlyActiveInCombat;
+            configuration.Save();
+        }
+
+        if (ImGui.Checkbox("Scale Anyone", ref alterAnyone))
+        {
+            configuration.AlterAnyone = alterAnyone;
+            configuration.Save();
+        }
+        ImGui.SameLine();
+        ImGui.TextDisabled("(other players too)");
+
+        ImGui.EndDisabled();
+        ImGui.Unindent();
+    }
+
+    private void DrawSync()
+    {
+        var statusText = plugin.Sync.Status == SyncStatus.NeedSecret ? "Need account ID" : plugin.Sync.Status.ToString();
+        ImGui.Text("Sync status: " + statusText);
+        if (!string.IsNullOrEmpty(plugin.Sync.LastError))
+            ImGui.TextWrapped(plugin.Sync.LastError);
+
+        ImGui.Separator();
+        ImGui.Text("Characters on this account");
+        var owned = plugin.Sync.OwnedSnapshot();
+        if (owned.Length == 0)
+        {
+            ImGui.TextDisabled("None yet.");
+        }
+        else
+        {
+            foreach (var row in owned)
+            {
+                var key = row.CharId.ToString();
+                var name = configuration.KnownCharacters != null && configuration.KnownCharacters.TryGetValue(key, out var known)
+                    ? known
+                    : "Another character";
+                var here = row.CharId == plugin.Sync.LocalCharId ? " (this character)" : "";
+                var verified = row.Verified ? "verified" : "unverified";
+                ImGui.BulletText(name + here + " — " + verified);
+            }
+        }
+
+        DrawVerify(owned);
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Text("Account Management");
+
+        if (ImGui.Button("Copy account ID"))
+            plugin.Sync.CopySecretToClipboard(text => ImGui.SetClipboardText(text));
+        ImGui.SameLine();
+        if (ImGui.Button("Release character"))
+            plugin.Sync.RequestRelease();
+
+        if (!showImport && ImGui.Button("Import account ID"))
+            showImport = true;
+        if (!showImport && !confirmRotate)
+            ImGui.SameLine();
+        if (!confirmRotate && ImGui.Button("Rotate account ID"))
+            confirmRotate = true;
+
+        if (showImport)
+        {
+            ImGui.TextWrapped("Paste the account ID from your other PC.");
+            ImGui.InputText("Account ID", ref importSecret, 80);
+            if (ImGui.Button("Import"))
+            {
+                plugin.Sync.RequestImport(importSecret);
+                importSecret = "";
+                showImport = false;
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel import"))
+            {
+                importSecret = "";
+                showImport = false;
+            }
+        }
+        if (confirmRotate)
+        {
+            ImGui.TextWrapped("Rotating signs out every PC using the current account ID.");
+            if (ImGui.Button("Confirm rotate"))
+            {
+                plugin.Sync.RequestRotate();
+                confirmRotate = false;
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel rotate"))
+                confirmRotate = false;
+        }
+    }
+
+    private void DrawVerify(OwnedCharacter[] owned)
+    {
+        var status = plugin.Sync.Status;
+        var pending = plugin.Sync.PendingCode;
+        var inUse = status == SyncStatus.InUse || status == SyncStatus.Reclaiming;
+
+        var localId = plugin.Sync.LocalCharId;
+        var unverified = false;
+        foreach (var row in owned)
+        {
+            if (row.CharId == localId && localId != 0)
+                unverified = !row.Verified;
+        }
+
+        if (!inUse && !unverified && pending == null)
+            return;
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Text("Verify this character");
+        if (inUse)
+            ImGui.TextWrapped("This character is already in use on another account. Verify it through Lodestone to move it here.");
+        else
+            ImGui.TextWrapped("Sync works without this. Verifying proves the character is yours on Lodestone, so it can move to a new account later.");
+
+        if (pending == null)
+        {
+            if (ImGui.Button("Get Lodestone code"))
+                plugin.Sync.RequestReclaim();
+        }
+        else
+        {
+            ImGui.TextWrapped("Paste this code into your Lodestone character bio, then click Verify.");
+            ImGui.Text(pending);
+            if (ImGui.Button("Copy code"))
+                ImGui.SetClipboardText(pending);
+            ImGui.SameLine();
+            if (ImGui.Button("Verify"))
+                plugin.Sync.RequestVerify();
+        }
+
+        if (inUse && ImGui.Button("Try claim again"))
+            plugin.Sync.RequestRetry();
+    }
+
+    private static void DrawChangelog()
+    {
+        foreach (var entry in Changelog.Entries)
+        {
+            ImGui.Text(entry.Version);
+            foreach (var note in entry.Notes)
+                ImGui.BulletText(note);
+            ImGui.Spacing();
+        }
+    }
+}

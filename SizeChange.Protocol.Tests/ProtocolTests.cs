@@ -92,7 +92,7 @@ public class ProtocolTests
         Assert.NotNull(workspace);
         var paths = new[]
         {
-            Path.Combine(workspace!, "SizeChange", "SizeChange.Protocol.Tests", "vectors", "v2.json"),
+            Path.Combine(workspace!, "SizeChangeRevamped", "SizeChange.Protocol.Tests", "vectors", "v2.json"),
             Path.Combine(workspace!, "SizeChangeServer", "tests", "vectors", "v2.json"),
         };
         foreach (var path in paths)
@@ -107,7 +107,7 @@ public class ProtocolTests
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir != null)
         {
-            if (Directory.Exists(Path.Combine(dir.FullName, "SizeChange")) &&
+            if (Directory.Exists(Path.Combine(dir.FullName, "SizeChangeRevamped")) &&
                 Directory.Exists(Path.Combine(dir.FullName, "SizeChangeServer")))
                 return dir.FullName;
             dir = dir.Parent;

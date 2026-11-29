@@ -20,6 +20,7 @@ public enum SyncStatus
 public sealed class SyncClient : IDisposable
 {
     private const int FrameMs = 33;
+    private const int SilentSessionSeconds = 5;
     private readonly SyncApi api;
     private readonly SyncSecretStore store;
     private readonly Action<string> log;
@@ -47,6 +48,12 @@ public sealed class SyncClient : IDisposable
     private bool releaseRequested;
     private bool retryRequested;
     private string? importHex;
+    private bool secretRejected;
+    private long lastBroadcastUnix;
+    private OwnedCharacter[] owned = [];
+    private bool ownedDirty = true;
+    private bool listVisible;
+    private long lastOwnedFetch;
 
     private UdpClient? udp;
     private Thread? sendThread;
@@ -69,6 +76,25 @@ public sealed class SyncClient : IDisposable
     public string LastError { get; private set; } = "";
     public string? PendingCode { get; private set; }
     public bool HasSecret => secret != null;
+
+    public ulong LocalCharId
+    {
+        get
+        {
+            lock (gate)
+                return contentId == 0 ? 0 : CharacterId.FromContentId(contentId);
+        }
+    }
+
+    public OwnedCharacter[] OwnedSnapshot()
+    {
+        lock (gate) return (OwnedCharacter[])owned.Clone();
+    }
+
+    public void NotifyOwnedListVisible()
+    {
+        lock (gate) listVisible = true;
+    }
 
     public void SetEnabled(bool on)
     {
@@ -170,22 +196,51 @@ public sealed class SyncClient : IDisposable
             var created = api.CreateSecret(cancel.Token).GetAwaiter().GetResult();
             store.Save(created);
             lock (gate) secret = created;
+            secretRejected = false;
             SetError("");
+        }
+
+        MaybeRefreshOwned();
+
+        if (SessionIsSilent())
+        {
+            DropDeadSession();
+            return;
         }
 
         var current = session;
         if (current == null || current.ExpiresSoon)
         {
+            if (secretRejected)
+            {
+                StopLive();
+                SetStatus(SyncStatus.NeedSecret);
+                return;
+            }
+
             StopLive();
             SetStatus(SyncStatus.Connecting);
             byte[]? secretSnap;
             lock (gate) secretSnap = secret;
-            current = api.CreateSession(secretSnap!, cancel.Token).GetAwaiter().GetResult();
+            try
+            {
+                current = api.CreateSession(secretSnap!, cancel.Token).GetAwaiter().GetResult();
+            }
+            catch (SyncApiException ex) when (ex.Code == "unauthorized")
+            {
+                secretRejected = true;
+                StopLive();
+                SetStatus(SyncStatus.NeedSecret);
+                SetError(ex.Message);
+                log("Sync: " + ex.Message);
+                return;
+            }
             lock (gate)
             {
                 session = current;
                 claimedChar = 0;
             }
+            secretRejected = false;
             SetError("");
         }
 
@@ -231,6 +286,7 @@ public sealed class SyncClient : IDisposable
                 claimedChar = charId;
                 blockedChar = 0;
             }
+            MarkOwnedDirty();
             SetError("");
         }
 
@@ -275,7 +331,7 @@ public sealed class SyncClient : IDisposable
         {
             if (!Hex.TryDecode(import, SyncSecretStore.SecretSize, out var bytes))
             {
-                SetError("That secret is not 32 bytes of hex.");
+                SetError("That account ID is not 32 bytes of hex.");
             }
             else
             {
@@ -290,6 +346,8 @@ public sealed class SyncClient : IDisposable
                     reclaimId = null;
                     PendingCode = null;
                 }
+                secretRejected = false;
+                MarkOwnedDirty();
                 SetError("");
             }
         }
@@ -300,7 +358,7 @@ public sealed class SyncClient : IDisposable
                 byte[]? secretSnap;
                 lock (gate) secretSnap = secret;
                 if (secretSnap == null)
-                    throw new SyncApiException(0, "no_secret", "There is no secret to rotate yet.");
+                    throw new SyncApiException(0, "no_secret", "There is no account ID to rotate yet.");
                 var next = api.Rotate(secretSnap, cancel.Token).GetAwaiter().GetResult();
                 store.Save(next);
                 StopLive();
@@ -313,6 +371,8 @@ public sealed class SyncClient : IDisposable
                     reclaimId = null;
                     PendingCode = null;
                 }
+                secretRejected = false;
+                MarkOwnedDirty();
             });
 
         if (release)
@@ -337,6 +397,7 @@ public sealed class SyncClient : IDisposable
                     claimedChar = 0;
                     blockedChar = 0;
                 }
+                MarkOwnedDirty();
             });
 
         if (reclaim)
@@ -366,7 +427,9 @@ public sealed class SyncClient : IDisposable
                 {
                     reclaimId = challenge.Id;
                     PendingCode = challenge.Code;
-                    blockedChar = CharacterId.FromContentId(cid);
+                    var target = CharacterId.FromContentId(cid);
+                    if (claimedChar != target)
+                        blockedChar = target;
                 }
                 SetStatus(SyncStatus.Reclaiming);
             });
@@ -392,6 +455,7 @@ public sealed class SyncClient : IDisposable
                     reclaimId = null;
                     PendingCode = null;
                 }
+                MarkOwnedDirty();
                 SetError("");
             });
     }
@@ -418,7 +482,6 @@ public sealed class SyncClient : IDisposable
             return;
 
         var key = sessionSnap.Key;
-        var sessionId = sessionSnap.Id;
         var port = sessionSnap.UdpPort;
         UdpClient client;
         lock (liveGate)
@@ -430,7 +493,8 @@ public sealed class SyncClient : IDisposable
             client.Client.ReceiveTimeout = 1000;
             udp = client;
             live = true;
-            sendThread = new Thread(() => SendLoop(client, key, sessionId)) { IsBackground = true, Name = "SizeChange.Sync.Send" };
+            NoteBroadcast();
+            sendThread = new Thread(() => SendLoop(client, sessionSnap)) { IsBackground = true, Name = "SizeChange.Sync.Send" };
             recvThread = new Thread(() => ReceiveLoop(client, key)) { IsBackground = true, Name = "SizeChange.Sync.Recv" };
             sendThread.Start();
             recvThread.Start();
@@ -461,9 +525,8 @@ public sealed class SyncClient : IDisposable
         client?.Dispose();
     }
 
-    private void SendLoop(UdpClient client, byte[] key, uint sessionId)
+    private void SendLoop(UdpClient client, SyncSession sessionSnap)
     {
-        ulong seq = 1;
         while (live && running)
         {
             try
@@ -477,9 +540,9 @@ public sealed class SyncClient : IDisposable
                 }
                 if (cid != 0)
                 {
-                    var packet = SyncProtocol.SealPublish(key, sessionId, seq, CharacterId.FromContentId(cid), currentScale);
+                    var seq = sessionSnap.NextSeq++;
+                    var packet = SyncProtocol.SealPublish(sessionSnap.Key, sessionSnap.Id, seq, CharacterId.FromContentId(cid), currentScale);
                     client.Send(packet, packet.Length);
-                    seq++;
                 }
 
                 Thread.Sleep(FrameMs);
@@ -502,7 +565,10 @@ public sealed class SyncClient : IDisposable
             try
             {
                 var packet = client.Receive(ref remoteEndPoint);
-                if (SyncProtocol.TryOpenBroadcast(key, packet, out var chunk) && chunk.Entries.Length > 0)
+                if (!SyncProtocol.TryOpenBroadcast(key, packet, out var chunk))
+                    continue;
+                NoteBroadcast();
+                if (chunk.Entries.Length > 0)
                     Updates.Enqueue(chunk.Entries);
             }
             catch (ObjectDisposedException)
@@ -517,6 +583,77 @@ public sealed class SyncClient : IDisposable
     }
 
     private System.Net.IPEndPoint remoteEndPoint = new(System.Net.IPAddress.Any, 0);
+
+    private void MarkOwnedDirty()
+    {
+        ownedDirty = true;
+        lastOwnedFetch = 0;
+    }
+
+    private void MaybeRefreshOwned()
+    {
+        byte[]? secretSnap;
+        bool dirty;
+        bool visible;
+        lock (gate)
+        {
+            if (secret == null || secretRejected)
+                return;
+            secretSnap = secret;
+            dirty = ownedDirty;
+            visible = listVisible;
+        }
+        if (!dirty && !visible)
+            return;
+        var now = UnixNow();
+        if (!dirty && now - lastOwnedFetch < 30)
+        {
+            lock (gate) listVisible = false;
+            return;
+        }
+
+        try
+        {
+            var rows = api.ListCharacters(secretSnap!, cancel.Token).GetAwaiter().GetResult();
+            lock (gate)
+            {
+                owned = rows;
+                ownedDirty = false;
+                listVisible = false;
+                lastOwnedFetch = now;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            lock (gate)
+            {
+                listVisible = false;
+                lastOwnedFetch = now;
+            }
+            log("Sync: " + ex.Message);
+        }
+    }
+
+    private bool SessionIsSilent()
+    {
+        if (!live) return false;
+        return UnixNow() - Interlocked.Read(ref lastBroadcastUnix) >= SilentSessionSeconds;
+    }
+
+    private void DropDeadSession()
+    {
+        StopLive();
+        lock (gate)
+        {
+            session = null;
+            claimedChar = 0;
+        }
+        SetStatus(SyncStatus.Connecting);
+    }
+
+    private void NoteBroadcast() => Interlocked.Exchange(ref lastBroadcastUnix, UnixNow());
+
+    private static long UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
     private void SetStatus(SyncStatus status)
     {

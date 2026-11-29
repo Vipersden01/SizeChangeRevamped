@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -23,9 +24,14 @@ public sealed class SyncApiException : Exception
 public sealed record SyncSession(uint Id, byte[] Key, long ExpiresAt, int UdpPort)
 {
     public bool ExpiresSoon => DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= ExpiresAt - 300;
+
+    /// <summary>Next publish sequence for this session. It must keep climbing if the socket restarts.</summary>
+    public ulong NextSeq = 1;
 }
 
 public readonly record struct ClaimResult(bool Owned, bool Verified);
+
+public readonly record struct OwnedCharacter(ulong CharId, bool Verified);
 
 public readonly record struct ReclaimChallenge(string Id, string Code, long ExpiresAt);
 
@@ -94,6 +100,31 @@ public sealed class SyncApi : IDisposable
     public Task<byte[]> Rotate(byte[] secret, CancellationToken cancel) =>
         Post(secret, "v2/secrets/rotate", "{}", cancel, root => Hex.Decode(Required(root, "secret")));
 
+    public async Task<OwnedCharacter[]> ListCharacters(byte[] secret, CancellationToken cancel)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "v2/characters");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Hex.Encode(secret));
+        using var response = await http.SendAsync(request, cancel).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw Error((int)response.StatusCode, body);
+
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        if (!doc.RootElement.TryGetProperty("characters", out var list) || list.ValueKind != JsonValueKind.Array)
+            return [];
+
+        var rows = new List<OwnedCharacter>();
+        foreach (var item in list.EnumerateArray())
+        {
+            var idText = item.GetProperty("charId").GetString();
+            if (!ulong.TryParse(idText, out var id))
+                continue;
+            var verified = item.TryGetProperty("verified", out var flag) && flag.ValueKind == JsonValueKind.True;
+            rows.Add(new OwnedCharacter(id, verified));
+        }
+        return rows.ToArray();
+    }
+
     private Task<T> Post<T>(byte[]? secret, string path, string json, CancellationToken cancel, Func<JsonElement, T> read) =>
         Send(secret, HttpMethod.Post, path, json, cancel, read);
 
@@ -150,7 +181,7 @@ public sealed class SyncApi : IDisposable
             "lodestone_mismatch" => "This character is already verified to a different Lodestone profile.",
             "lodestone_unavailable" => "Lodestone could not be reached. Try again in a moment.",
             "rate_limited" => "Too many attempts. Wait a few minutes and try again.",
-            "unauthorized" => "The sync secret was rejected. Import the secret from your other PC, or rotate it there.",
+            "unauthorized" => "That account ID was rejected. Import the account ID from your other PC, or rotate it there.",
             _ => "Sync server returned " + code + ".",
         };
         return new SyncApiException(status, code, message);

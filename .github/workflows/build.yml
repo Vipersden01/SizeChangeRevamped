@@ -16,8 +16,8 @@ jobs:
       - name: Prepare Environment
         uses: ./.github/actions/prepare-environment
         with:
-          project: SizeChange
+          project: SizeChangeRevamped
       - name: Build and Upload Artifact
         uses: ./.github/actions/build-with-artifact
         with:
-          project: SizeChange
+          project: SizeChangeRevamped

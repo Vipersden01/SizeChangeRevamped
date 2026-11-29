@@ -8,6 +8,7 @@ using Dalamud.Plugin.Services;
 using SizeChange.Sync;
 using SizeChange.Windows;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Vector3 = FFXIVClientStructs.FFXIV.Common.Math.Vector3;
 using Dalamud.Game.ClientState.Conditions;
@@ -19,9 +20,15 @@ using Dalamud.Utility;
 namespace SizeChange;
 
 struct SCCharacterState {
-    public float PlayerScale;
-    public float PreviousScale;
+    public float BaseScale;
+    public float LastWritten;
+    public float LastHealthFactor;
+    public float LastObserved;
+    public bool HasWritten;
     public bool Syncing;
+    public bool Outside;
+    public bool AwaitLoad;
+    public long OutsideStableSince;
 }
 
 public sealed class Plugin : IDalamudPlugin
@@ -34,22 +41,26 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IPluginLog Logger { get; private set; } = null!;
 
-    private const string CommandName_SizeChange = "/sizechange";
+    private const string CommandName_SizeChange = "/scr";
     private const string CommandName_Scale = "/scale";
     private const string CommandName_Grow = "/grow";
     private const string CommandName_Shrink = "/shrink";
     private const string CommandName_Speed = "/speed";
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
+    private const float ScaleEpsilon = 0.0001f;
+    private const long OutsideSettleMs = 500;
 
     public Configuration Configuration { get; init; }
     private ConfigWindow ConfigWindow { get; init; }
     public SyncClient Sync { get; private set; } = null!;
 
-    public readonly WindowSystem WindowSystem = new("SizeChange");
+    public readonly WindowSystem WindowSystem = new("Size Change Revamped");
     private Dictionary<ulong, SCCharacterState> ContentIdToCharacterScaleMap = new Dictionary<ulong, SCCharacterState>();
 
-    private volatile float localScale;
+    private float localScale = 1f;
+    private float chosenScale = 1f;
+    private bool hasChosenScale;
 
     private uint lastTerritoryType = 0;
     private uint lastInstance = 0;
@@ -58,6 +69,7 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        Configuration.KnownCharacters ??= new Dictionary<string, string>();
         Sync = new SyncClient(Configuration.SyncApiBase, PluginInterface.GetPluginConfigDirectory(), message => Logger.Warning("{Message}", message));
         Sync.SetEnabled(Configuration.Sync);
 
@@ -65,12 +77,20 @@ public sealed class Plugin : IDalamudPlugin
         ClientState.Logout += OnLogout;
 
         ConfigWindow = new ConfigWindow(this);
-
         WindowSystem.AddWindow(ConfigWindow);
+
+        var version = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.0.0.0";
+        if (Configuration.LastSeenChangelog != version)
+        {
+            ConfigWindow.SelectChangelog = true;
+            ConfigWindow.IsOpen = true;
+            Configuration.LastSeenChangelog = version;
+            Configuration.Save();
+        }
 
         CommandManager.AddHandler(CommandName_SizeChange, new CommandInfo(OnCommand)
         {
-            HelpMessage = "opens the SizeChange config window"
+            HelpMessage = "opens the Size Change Revamped config window"
         });
 
         CommandManager.AddHandler(CommandName_Scale, new CommandInfo(OnCommand)
@@ -92,10 +112,10 @@ public sealed class Plugin : IDalamudPlugin
         {
             HelpMessage = "changes how quickly size changes happen"
         });
-        
-        
+
+
         PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
-        
+
         PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
         PluginInterface.UiBuilder.OpenMainUi += ToggleConfigUi;
     }
@@ -108,7 +128,7 @@ public sealed class Plugin : IDalamudPlugin
         Sync.Dispose();
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
-        
+
         WindowSystem.RemoveAllWindows();
 
         ConfigWindow.Dispose();
@@ -131,10 +151,12 @@ public sealed class Plugin : IDalamudPlugin
             if(args == Parameter_Enable)
             {
                 Configuration.Enable = true;
+                Configuration.Save();
             }
             if(args == Parameter_Disable)
             {
                 Configuration.Enable = false;
+                Configuration.Save();
             }
         }
 
@@ -150,19 +172,19 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     from_arg = Math.Abs(from_arg);
                     var player = ObjectTable.LocalPlayer;
-                    if (player != null) 
+                    if (player != null)
                     {
                         if(command == CommandName_Scale)
                         {
-                            UpdateScale((Character*)player.Address, from_arg);
+                            SetChosenScale((Character*)player.Address, from_arg);
                         }
                         else if(command == CommandName_Shrink)
                         {
-                            UpdateScale((Character*)player.Address, localScale/(1.0f + (from_arg/100.0f)));
+                            SetChosenScale((Character*)player.Address, ScaleBasis()/(1.0f + (from_arg/100.0f)));
                         }
                         else if(command == CommandName_Grow)
                         {
-                            UpdateScale((Character*)player.Address, localScale*(1.0f + (from_arg/100.0f)));
+                            SetChosenScale((Character*)player.Address, ScaleBasis()*(1.0f + (from_arg/100.0f)));
                         }
                     }
                 }
@@ -177,20 +199,20 @@ public sealed class Plugin : IDalamudPlugin
                     max_from_arg = Math.Abs(max_from_arg);
                     float from_random_range = rnd.NextSingle() * (max_from_arg - min_from_arg) + min_from_arg;
                     var player = ObjectTable.LocalPlayer;
-                    if (player != null) 
+                    if (player != null)
                     {
 
                         if(command == CommandName_Scale)
                         {
-                            UpdateScale((Character*)player.Address, from_random_range);
+                            SetChosenScale((Character*)player.Address, from_random_range);
                         }
                         else if(command == CommandName_Shrink)
                         {
-                            UpdateScale((Character*)player.Address, localScale/(1.0f + (from_random_range/100.0f)));
+                            SetChosenScale((Character*)player.Address, ScaleBasis()/(1.0f + (from_random_range/100.0f)));
                         }
                         else if(command == CommandName_Grow)
                         {
-                            UpdateScale((Character*)player.Address, localScale*(1.0f + (from_random_range/100.0f)));
+                            SetChosenScale((Character*)player.Address, ScaleBasis()*(1.0f + (from_random_range/100.0f)));
                         }
                     }
                 }
@@ -210,32 +232,28 @@ public sealed class Plugin : IDalamudPlugin
             if(float.TryParse(args, out from_arg))
             {
                 from_arg = Math.Abs(from_arg);
-                var player = ObjectTable.LocalPlayer;
                 from_arg = Math.Clamp(from_arg, ConfigWindow.MINIMUM_SPEED, 25.0f);
                 Configuration.Speed = from_arg / 100.0f;
+                Configuration.Save();
             }
         }
     }
 
-    private unsafe void UpdateScale(Character* actor, float scale)
-    {
-        SCCharacterState charState;
-        if(ContentIdToCharacterScaleMap.ContainsKey(actor->ContentId))
-        {
-            charState = ContentIdToCharacterScaleMap[actor->ContentId];
-        }
-        else
-        {
-            charState = new SCCharacterState();
-        }
-        charState.PlayerScale = scale;
-        var draw = (CharacterBase*)actor->DrawObject;
-        var currentScale = draw->Scale.Y;
-        charState.PreviousScale = currentScale;
+    private float ScaleBasis() => hasChosenScale ? chosenScale : (localScale > ScaleEpsilon ? localScale : 1f);
 
+    private unsafe void SetChosenScale(Character* actor, float scale)
+    {
+        hasChosenScale = true;
+        chosenScale = scale;
+        localScale = scale;
+        ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
+        charState.BaseScale = scale;
+        charState.Outside = false;
+        charState.AwaitLoad = false;
+        charState.OutsideStableSince = 0;
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;
     }
-    
+
     private unsafe void OnFrameworkUpdate(IFramework framework)
     {
         bool disable = (ClientState.IsPvP || !Configuration.Enable|| (Configuration.OnlyActiveInCombat && !Condition[ConditionFlag.InCombat]));
@@ -261,8 +279,8 @@ public sealed class Plugin : IDalamudPlugin
                 if (!contentByCharId.TryGetValue(scaleTuple.CharId, out var contentId)) continue;
                 if (localId == contentId) continue;
                 if (!ContentIdToCharacterScaleMap.TryGetValue(contentId, out var charState))
-                    charState = new SCCharacterState { PreviousScale = 1.0f };
-                charState.PlayerScale = scaleTuple.Scale;
+                    charState = new SCCharacterState { BaseScale = 1.0f };
+                charState.BaseScale = scaleTuple.Scale;
                 charState.Syncing = true;
                 ContentIdToCharacterScaleMap[contentId] = charState;
             }
@@ -273,24 +291,27 @@ public sealed class Plugin : IDalamudPlugin
             if (actor == null) continue;
             ulong actorContentId = ((Character*)actor.Address)->ContentId;
             bool isLocalPlayer = localId == actorContentId;
-            if(isLocalPlayer)
+            if(isLocalPlayer && (currentTerritoryType != lastTerritoryType || currentInstance != lastInstance))
             {
-                //Zone changed. Keep previous scale.
-                if(currentTerritoryType != lastTerritoryType || currentInstance != lastInstance)
+                if (lastTerritoryType != 0)
+                    Logger.Debug("Zone change to {Territory} instance {Instance}", currentTerritoryType, currentInstance);
+                lastTerritoryType = currentTerritoryType;
+                lastInstance = currentInstance;
+                ContentIdToCharacterScaleMap.TryGetValue(actorContentId, out var charState);
+                charState.HasWritten = false;
+                charState.Outside = false;
+                charState.OutsideStableSince = 0;
+                charState.LastObserved = 0;
+                if (hasChosenScale)
                 {
-                    Logger.Warning("Zone change detected");
-                    if (ContentIdToCharacterScaleMap.TryGetValue(actorContentId, out var charState))
-                    {
-                        var draw = ((Character*)actor.Address)->DrawObject;
-                        if(draw != null)
-                        {
-                            lastTerritoryType = currentTerritoryType;
-                            lastInstance = currentInstance;
-                            draw->Scale.Y = charState.PreviousScale;
-                            ((Character*)actor.Address)->Scale = charState.PreviousScale;
-                        }
-                    }
+                    charState.BaseScale = chosenScale;
+                    charState.AwaitLoad = false;
                 }
+                else
+                {
+                    charState.AwaitLoad = true;
+                }
+                ContentIdToCharacterScaleMap[actorContentId] = charState;
             }
 
             AdjustScale((Character*)actor.Address, Configuration.GrowFromDamage, disable || (!isLocalPlayer && !Configuration.AlterAnyone), isLocalPlayer);
@@ -298,88 +319,159 @@ public sealed class Plugin : IDalamudPlugin
             {
                 float scaleNow = 1f;
                 if (ContentIdToCharacterScaleMap.TryGetValue(actorContentId, out var synced))
-                    scaleNow = synced.PreviousScale;
-                Sync.SetLocal(actorContentId, pc.Name.TextValue, HomeWorldName(pc), scaleNow);
+                    scaleNow = synced.HasWritten ? synced.LastWritten : synced.BaseScale;
+                var home = HomeWorldName(pc);
+                Sync.SetLocal(actorContentId, pc.Name.TextValue, home, scaleNow);
+                RememberCharacter(actorContentId, pc.Name.TextValue, home);
             }
         }
 
         //So this is real stupid but it should work. The functionality of this plugin requires that it update after anything else that might set the scale
         //This should ensure that without costing too much performance, and as an added bonus I don't actually have to handle any IPC nonsense with Customize+
-        //which seems like a complete nightmare. 
+        //which seems like a complete nightmare.
         Framework.Update -= OnFrameworkUpdate;
         Framework.Update += OnFrameworkUpdate;
+    }
+
+    private void RememberCharacter(ulong contentId, string name, string world)
+    {
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(world))
+            return;
+        var key = CharacterId.FromContentId(contentId).ToString();
+        var label = name.Trim() + " @ " + world;
+        if (Configuration.KnownCharacters.TryGetValue(key, out var known) && known == label)
+            return;
+        Configuration.KnownCharacters[key] = label;
+        Configuration.Save();
     }
 
     // find the actor's health and shield value and uses that to adjust the model's scale
     public unsafe void AdjustScale(Character* actor, bool growFromDamage, bool disable, bool isLocalPlayer)
     {
         if (actor == null) return;
-        float maxhp = actor->MaxHealth;
-        float shield = (actor->ShieldValue / 100f) * maxhp;
-        float health = actor->Health + shield;
-        float hpRatio = health / maxhp;
 
         var draw = (CharacterBase*)actor->DrawObject;
+        if (draw == null) return;
 
-        if (draw != null)
+        float observed = draw->Scale.Y;
+        ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
+        if (charState.BaseScale <= ScaleEpsilon)
+            charState.BaseScale = 1f;
+
+        if (!Configuration.Sync && !isLocalPlayer)
         {
-            float scale = draw->Scale.Y;
-            
-            float previousScale = scale;
-            SCCharacterState charState;
-            if(ContentIdToCharacterScaleMap.ContainsKey(actor->ContentId))
-            {
-                charState = ContentIdToCharacterScaleMap[actor->ContentId];
-                previousScale = charState.PreviousScale;
-                if(!Configuration.Sync && !isLocalPlayer)
-                {
-                    charState.Syncing = false;
-                    charState.PlayerScale = 1.0f;
-                }
-            }
-            else
-            {
-                charState.PlayerScale = 1.0f;
-                charState.Syncing = false;
-            }
-            if ((!charState.Syncing || isLocalPlayer) && previousScale != scale)
-            {
-                charState.PlayerScale = scale;
-            }
-            
-            float targetScale = (disable || charState.Syncing) ? charState.PlayerScale : growFromDamage ? 
-            Math.Clamp(Configuration.MaxScaleMultiplier - (Configuration.MaxScaleMultiplier * hpRatio), Configuration.MinScaleMultiplier, Configuration.MaxScaleMultiplier)*charState.PlayerScale : 
-            Math.Clamp(hpRatio, Configuration.MinScaleMultiplier, float.PositiveInfinity)*charState.PlayerScale;
-            if(charState.Syncing)
-            {
-                scale = targetScale;
-            }
-            else
-            {
-                scale = float.Lerp(previousScale, targetScale, Configuration.Speed);
-            }
-            
-            draw->Scale = new Vector3(scale, scale, scale);
-
-            actor->Scale = scale;
-            charState.PreviousScale = scale;
-            ContentIdToCharacterScaleMap[actor->ContentId] = charState;
-            /*var mount = actor->Mount.MountObject;
-            if(mount != null)
-            {
-                var mountDraw = (CharacterBase*) mount->DrawObject;
-                if(mountDraw != null)
-                {
-                    mountDraw->Scale = new Vector3(scale, scale, scale);
-                }
-            }*/
-            if(isLocalPlayer)
-            {
-                localScale = charState.PreviousScale;
-            }
+            charState.Syncing = false;
+            if (!charState.HasWritten)
+                charState.BaseScale = 1f;
         }
+
+        if (charState.Syncing && !isLocalPlayer)
+        {
+            WriteScale(actor, draw, ref charState, charState.BaseScale, 1f);
+            ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+            return;
+        }
+
+        if (charState.AwaitLoad)
+        {
+            if (!HoldForStable(ref charState, observed, logOutside: false, actor))
+            {
+                ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+                return;
+            }
+            charState.BaseScale = observed > ScaleEpsilon ? observed : 1f;
+            charState.AwaitLoad = false;
+            charState.HasWritten = false;
+        }
+        else if (charState.HasWritten && MathF.Abs(observed - charState.LastWritten) > ScaleEpsilon)
+        {
+            if (!HoldForStable(ref charState, observed, logOutside: true, actor))
+            {
+                ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+                return;
+            }
+            var factor = charState.LastHealthFactor < 0.01f ? 1f : charState.LastHealthFactor;
+            charState.BaseScale = observed / factor;
+            charState.Outside = false;
+            charState.OutsideStableSince = 0;
+        }
+        else
+        {
+            charState.Outside = false;
+            charState.OutsideStableSince = 0;
+        }
+
+        if (!charState.HasWritten && !(isLocalPlayer && hasChosenScale) && observed > ScaleEpsilon)
+            charState.BaseScale = observed;
+        if (isLocalPlayer && hasChosenScale && !charState.HasWritten)
+            charState.BaseScale = chosenScale;
+
+        float healthFactor = HealthFactor(actor, growFromDamage, disable);
+        float target = charState.BaseScale * healthFactor;
+        float from = charState.HasWritten ? charState.LastWritten : observed;
+        float scale = float.Lerp(from, target, Configuration.Speed);
+        WriteScale(actor, draw, ref charState, scale, healthFactor);
+        ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+        if (isLocalPlayer)
+            localScale = charState.BaseScale;
     }
-    
+
+    private unsafe bool HoldForStable(ref SCCharacterState charState, float observed, bool logOutside, Character* actor)
+    {
+        bool moving = charState.LastObserved > ScaleEpsilon && MathF.Abs(observed - charState.LastObserved) > ScaleEpsilon;
+        if (charState.LastObserved <= ScaleEpsilon || moving)
+        {
+            if (logOutside && !charState.Outside)
+                Logger.Debug("Outside scale write {Old} -> {New} statuses {Statuses}", charState.LastWritten, observed, StatusIds(actor));
+            charState.Outside = true;
+            charState.OutsideStableSince = 0;
+            charState.LastObserved = observed;
+            return false;
+        }
+
+        var now = Environment.TickCount64;
+        if (charState.OutsideStableSince == 0)
+            charState.OutsideStableSince = now;
+        charState.LastObserved = observed;
+        return now - charState.OutsideStableSince >= OutsideSettleMs;
+    }
+
+    private unsafe void WriteScale(Character* actor, CharacterBase* draw, ref SCCharacterState charState, float scale, float healthFactor)
+    {
+        draw->Scale = new Vector3(scale, scale, scale);
+        actor->Scale = scale;
+        charState.LastWritten = scale;
+        charState.LastObserved = scale;
+        charState.LastHealthFactor = healthFactor;
+        charState.HasWritten = true;
+    }
+
+    private unsafe float HealthFactor(Character* actor, bool growFromDamage, bool disable)
+    {
+        if (disable) return 1f;
+        float maxhp = actor->MaxHealth;
+        if (maxhp <= 0) return 1f;
+        float shield = (actor->ShieldValue / 100f) * maxhp;
+        float hpRatio = (actor->Health + shield) / maxhp;
+        if (growFromDamage)
+        {
+            float grown = Configuration.MaxScaleMultiplier - (Configuration.MaxScaleMultiplier * hpRatio);
+            return Math.Clamp(grown, Configuration.MinScaleMultiplier, Configuration.MaxScaleMultiplier);
+        }
+        return Math.Clamp(hpRatio, Configuration.MinScaleMultiplier, float.PositiveInfinity);
+    }
+
+    private static unsafe string StatusIds(Character* actor)
+    {
+        var manager = actor->GetStatusManager();
+        if (manager == null) return "";
+        var count = Math.Min((int)manager->NumValidStatuses, 30);
+        var ids = new ushort[count];
+        for (var i = 0; i < count; i++)
+            ids[i] = manager->Status[i].StatusId;
+        return string.Join(",", ids);
+    }
+
     public void ToggleConfigUi() => ConfigWindow.Toggle();
 
     private static string HomeWorldName(IPlayerCharacter player)
