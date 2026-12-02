@@ -177,7 +177,7 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Separator();
 #endif
         plugin.Sync.NotifyPairsVisible();
-        var statusText = plugin.Sync.Status == SyncStatus.NeedSecret ? "Need account ID" : plugin.Sync.Status.ToString();
+        var statusText = SyncStatusText(plugin.Sync.Status);
         ImGui.Text("Sync status: " + statusText);
         if (!string.IsNullOrEmpty(plugin.Sync.LastError))
             ImGui.TextWrapped(plugin.Sync.LastError);
@@ -279,7 +279,7 @@ public class ConfigWindow : Window, IDisposable
         {
             var note = configuration.PairNotes != null && configuration.PairNotes.TryGetValue(row.Code, out var saved) ? saved : "";
             ImGui.SetNextItemWidth(160);
-            if (ImGui.InputText("##note-" + row.Code, ref note, 40))
+            if (ImGui.InputText("Name##" + row.Code, ref note, 40))
             {
                 configuration.PairNotes ??= new();
                 if (string.IsNullOrWhiteSpace(note))
@@ -311,10 +311,27 @@ public class ConfigWindow : Window, IDisposable
         }
     }
 
+    private static string SyncStatusText(SyncStatus status) => status switch
+    {
+        SyncStatus.Off => "Off",
+        SyncStatus.NeedSecret => "Need account ID",
+        SyncStatus.Connecting => "Connecting",
+        SyncStatus.Claiming => "Claiming this character",
+        SyncStatus.InUse => "This character is already in use",
+        SyncStatus.Reclaiming => "Waiting on Lodestone",
+        SyncStatus.Verifying => "Checking Lodestone",
+        SyncStatus.Live => "Live",
+        _ => status.ToString(),
+    };
+
     private static string PairStatus(PairInfo row)
     {
-        if (row.PausedByMe || row.PausedByThem)
+        if (row.PausedByMe && row.PausedByThem)
             return "Paused";
+        if (row.PausedByMe)
+            return "Paused by you";
+        if (row.PausedByThem)
+            return "Paused by them";
         if (!row.Mutual)
             return "Waiting for them to add you";
         return row.Online ? "Paired, online" : "Paired, offline";

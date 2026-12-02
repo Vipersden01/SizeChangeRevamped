@@ -8,8 +8,8 @@ public static class Changelog
     [
         new("2.0.5.0",
         [
-            "Sync uses pairs. You only see scale changes from people you are paired with.",
-            "Sync only sends your scale when it changes.",
+            "Sync now uses pairs. You and the other person both add each other's pair code from the Sync tab, extending soon.",
+            "Your scale is sent when it changes, instead of all the time.",
         ]),
         new("2.0.0.0",
         [

@@ -64,6 +64,7 @@ public sealed class SyncClient : IDisposable
     private long lastBroadcastUnix;
     private OwnedCharacter[] owned = [];
     private bool ownedDirty = true;
+    private bool ownedFailed;
     private bool listVisible;
     private long lastOwnedFetch;
     private bool helloPending;
@@ -77,6 +78,7 @@ public sealed class SyncClient : IDisposable
     private PairInfo[] pairs = [];
     private string pairCode = "";
     private bool pairsDirty = true;
+    private bool pairsFailed;
     private bool pairsVisible;
     private long lastPairsFetch;
     private readonly Dictionary<byte, SyncProtocol.ScaleEntry[]> snapshotParts = new();
@@ -664,7 +666,7 @@ public sealed class SyncClient : IDisposable
                 if (!hello && !changed && !due)
                     continue;
 
-                var flags = (byte)((hello || !changed) ? SyncProtocol.FlagHello : 0);
+                var flags = (byte)((hello || due) ? SyncProtocol.FlagHello : 0);
                 var seq = sessionSnap.NextSeq++;
                 var packet = SyncProtocol.SealUpdate(sessionSnap.Key, sessionSnap.Id, seq, CharacterId.FromContentId(cid), currentScale, flags);
                 client.Send(packet, packet.Length);
@@ -672,7 +674,7 @@ public sealed class SyncClient : IDisposable
                 lock (gate)
                 {
                     sentScale = currentScale;
-                    if (hello)
+                    if (hello || due)
                         helloPending = false;
                 }
             }
@@ -767,6 +769,7 @@ public sealed class SyncClient : IDisposable
     {
         byte[]? secretSnap;
         bool dirty;
+        bool failed;
         bool visible;
         lock (gate)
         {
@@ -774,12 +777,13 @@ public sealed class SyncClient : IDisposable
                 return;
             secretSnap = secret;
             dirty = pairsDirty;
+            failed = pairsFailed;
             visible = pairsVisible;
         }
         if (!dirty && !visible)
             return;
         var now = UnixNow();
-        if (!dirty && now - lastPairsFetch < 10)
+        if ((failed || !dirty) && now - lastPairsFetch < 10)
         {
             lock (gate) pairsVisible = false;
             return;
@@ -793,6 +797,7 @@ public sealed class SyncClient : IDisposable
                 pairCode = listed.PairCode;
                 pairs = listed.Pairs;
                 pairsDirty = false;
+                pairsFailed = false;
                 pairsVisible = false;
                 lastPairsFetch = now;
             }
@@ -801,6 +806,7 @@ public sealed class SyncClient : IDisposable
         {
             lock (gate)
             {
+                pairsFailed = true;
                 pairsVisible = false;
                 lastPairsFetch = now;
             }
@@ -812,6 +818,7 @@ public sealed class SyncClient : IDisposable
     {
         byte[]? secretSnap;
         bool dirty;
+        bool failed;
         bool visible;
         lock (gate)
         {
@@ -819,11 +826,17 @@ public sealed class SyncClient : IDisposable
                 return;
             secretSnap = secret;
             dirty = ownedDirty;
+            failed = ownedFailed;
             visible = listVisible;
         }
         if (!dirty && !visible)
             return;
         var now = UnixNow();
+        if (failed && now - lastOwnedFetch < 10)
+        {
+            lock (gate) listVisible = false;
+            return;
+        }
         if (!dirty && now - lastOwnedFetch < 30)
         {
             lock (gate) listVisible = false;
@@ -837,6 +850,7 @@ public sealed class SyncClient : IDisposable
             {
                 owned = rows;
                 ownedDirty = false;
+                ownedFailed = false;
                 listVisible = false;
                 lastOwnedFetch = now;
             }
@@ -845,6 +859,7 @@ public sealed class SyncClient : IDisposable
         {
             lock (gate)
             {
+                ownedFailed = true;
                 listVisible = false;
                 lastOwnedFetch = now;
             }
