@@ -70,8 +70,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         Configuration.KnownCharacters ??= new Dictionary<string, string>();
-        Sync = new SyncClient(Configuration.SyncApiBase, PluginInterface.GetPluginConfigDirectory(), message => Logger.Warning("{Message}", message));
-        Sync.SetEnabled(Configuration.Sync);
+        OpenSync();
 
         Framework.Update += OnFrameworkUpdate;
         ClientState.Logout += OnLogout;
@@ -121,6 +120,45 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private void OnLogout(int type, int code) => Sync.NotifyLoggedOut();
+
+    private const string LocalSyncApi = "http://127.0.0.1:8787";
+    private const string LocalSyncSecretFile = "sync_secret.local.txt";
+
+    private string SyncAddress()
+    {
+#if DEBUG
+        if (Configuration.UseLocalSync)
+            return LocalSyncApi;
+#endif
+        return Configuration.SyncApiBase;
+    }
+
+    private string SyncSecretFile()
+    {
+#if DEBUG
+        if (Configuration.UseLocalSync)
+            return LocalSyncSecretFile;
+#endif
+        return SyncSecretStore.DefaultFileName;
+    }
+
+    private void OpenSync()
+    {
+        Sync = new SyncClient(SyncAddress(), PluginInterface.GetPluginConfigDirectory(), message => Logger.Warning("{Message}", message), SyncSecretFile());
+        Sync.SetEnabled(Configuration.Sync);
+    }
+
+#if DEBUG
+    public void UseLocalSyncServer(bool local)
+    {
+        if (Configuration.UseLocalSync == local)
+            return;
+        Configuration.UseLocalSync = local;
+        Configuration.Save();
+        Sync.Dispose();
+        OpenSync();
+    }
+#endif
 
     public void Dispose()
     {
@@ -272,17 +310,35 @@ public sealed class Plugin : IDalamudPlugin
             contentByCharId[CharacterId.FromContentId(listedId)] = listedId;
         }
 
-        while (Sync.Updates.TryDequeue(out SyncProtocol.ScaleEntry[]? scaleMapping))
+        var loaded = new HashSet<ulong>(contentByCharId.Values);
+        while (Sync.Updates.TryDequeue(out SyncPush push))
         {
-            foreach (var scaleTuple in scaleMapping)
+            if (push.Kind == SyncPushKind.Snapshot)
             {
-                if (!contentByCharId.TryGetValue(scaleTuple.CharId, out var contentId)) continue;
-                if (localId == contentId) continue;
-                if (!ContentIdToCharacterScaleMap.TryGetValue(contentId, out var charState))
-                    charState = new SCCharacterState { BaseScale = 1.0f };
-                charState.BaseScale = scaleTuple.Scale;
-                charState.Syncing = true;
-                ContentIdToCharacterScaleMap[contentId] = charState;
+                var seen = new HashSet<ulong>();
+                foreach (var scaleTuple in push.Entries)
+                {
+                    if (!TryApplySynced(contentByCharId, localId, scaleTuple, seen)) continue;
+                }
+                var stale = new List<ulong>();
+                foreach (var pair in ContentIdToCharacterScaleMap)
+                {
+                    if (!pair.Value.Syncing || !loaded.Contains(pair.Key) || seen.Contains(pair.Key)) continue;
+                    stale.Add(pair.Key);
+                }
+                foreach (var contentId in stale)
+                    ClearSynced(contentId);
+            }
+            else
+            {
+                foreach (var scaleTuple in push.Entries)
+                {
+                    if (!contentByCharId.TryGetValue(scaleTuple.CharId, out var contentId) || localId == contentId) continue;
+                    if (scaleTuple.Scale == 0f)
+                        ClearSynced(contentId);
+                    else
+                        TryApplySynced(contentByCharId, localId, scaleTuple, null);
+                }
             }
         }
 
@@ -331,6 +387,29 @@ public sealed class Plugin : IDalamudPlugin
         //which seems like a complete nightmare.
         Framework.Update -= OnFrameworkUpdate;
         Framework.Update += OnFrameworkUpdate;
+    }
+
+    private bool TryApplySynced(Dictionary<ulong, ulong> contentByCharId, ulong localId, SyncProtocol.ScaleEntry scaleTuple, HashSet<ulong>? seen)
+    {
+        if (!contentByCharId.TryGetValue(scaleTuple.CharId, out var contentId) || localId == contentId)
+            return false;
+        if (!ContentIdToCharacterScaleMap.TryGetValue(contentId, out var charState))
+            charState = new SCCharacterState { BaseScale = 1.0f };
+        charState.BaseScale = scaleTuple.Scale;
+        charState.Syncing = true;
+        ContentIdToCharacterScaleMap[contentId] = charState;
+        seen?.Add(contentId);
+        return true;
+    }
+
+    private void ClearSynced(ulong contentId)
+    {
+        if (!ContentIdToCharacterScaleMap.TryGetValue(contentId, out var charState))
+            return;
+        charState.Syncing = false;
+        if (!charState.HasWritten)
+            charState.BaseScale = 1f;
+        ContentIdToCharacterScaleMap[contentId] = charState;
     }
 
     private void RememberCharacter(ulong contentId, string name, string world)

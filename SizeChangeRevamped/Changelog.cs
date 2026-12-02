@@ -6,6 +6,11 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.5.0",
+        [
+            "Sync uses pairs. You only see scale changes from people you are paired with.",
+            "Sync only sends your scale when it changes.",
+        ]),
         new("2.0.0.0",
         [
             "Size Change Revamped has its own settings. Open the window with /scr.",

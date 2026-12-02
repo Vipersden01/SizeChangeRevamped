@@ -10,11 +10,12 @@ namespace SizeChange.Sync;
 public sealed class SyncSecretStore
 {
     public const int SecretSize = 32;
+    public const string DefaultFileName = "sync_secret.txt";
     private readonly string path;
 
-    public SyncSecretStore(string directory)
+    public SyncSecretStore(string directory, string fileName = DefaultFileName)
     {
-        path = Path.Combine(directory, "sync_secret.txt");
+        path = Path.Combine(directory, fileName);
     }
 
     public string PathToFile => path;

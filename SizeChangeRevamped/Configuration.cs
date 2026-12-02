@@ -21,8 +21,12 @@ public class Configuration : IPluginConfiguration
     public bool GrowFromDamage { get; set; } = false;
     public bool Sync { get; set; } = false;
     public string SyncApiBase { get; set; } = "https://sizechange.stream";
+#if DEBUG
+    public bool UseLocalSync { get; set; } = false;
+#endif
     public string LastSeenChangelog { get; set; } = "";
     public Dictionary<string, string> KnownCharacters { get; set; } = new();
+    public Dictionary<string, string> PairNotes { get; set; } = new();
     
     public void Save()
     {
