@@ -13,6 +13,8 @@ public class ConfigWindow : Window, IDisposable
     private string importSecret = "";
     private bool showImport;
     private bool confirmRotate;
+    private string addPair = "";
+    private string? confirmRemove;
     public const float MINIMUM_SPEED = 0.00001f;
     public bool SelectChangelog;
 
@@ -167,7 +169,15 @@ public class ConfigWindow : Window, IDisposable
 
     private void DrawSync()
     {
-        var statusText = plugin.Sync.Status == SyncStatus.NeedSecret ? "Need account ID" : plugin.Sync.Status.ToString();
+#if DEBUG
+        var local = configuration.UseLocalSync;
+        if (ImGui.Checkbox("Use local WSL server", ref local))
+            plugin.UseLocalSyncServer(local);
+        ImGui.TextDisabled(local ? "http://127.0.0.1:8787" : configuration.SyncApiBase);
+        ImGui.Separator();
+#endif
+        plugin.Sync.NotifyPairsVisible();
+        var statusText = SyncStatusText(plugin.Sync.Status);
         ImGui.Text("Sync status: " + statusText);
         if (!string.IsNullOrEmpty(plugin.Sync.LastError))
             ImGui.TextWrapped(plugin.Sync.LastError);
@@ -194,6 +204,8 @@ public class ConfigWindow : Window, IDisposable
         }
 
         DrawVerify(owned);
+
+        DrawPairs();
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -241,6 +253,111 @@ public class ConfigWindow : Window, IDisposable
             if (ImGui.Button("Cancel rotate"))
                 confirmRotate = false;
         }
+    }
+
+    private void DrawPairs()
+    {
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Text("Pairs");
+        ImGui.TextWrapped("Only people you pair with, who also pair with you, can see your scale.");
+
+        var requests = plugin.Sync.RequestsSnapshot();
+        if (requests.Length > 0)
+        {
+            ImGui.Text("Pair requests");
+            foreach (var request in requests)
+            {
+                var who = string.IsNullOrWhiteSpace(request.Name) ? "Someone" : request.Name.Trim();
+                if (!string.IsNullOrWhiteSpace(request.World))
+                    who += " @ " + request.World.Trim();
+                ImGui.Text(who);
+                ImGui.SameLine();
+                if (ImGui.Button("Accept##" + request.Id))
+                    plugin.Sync.RequestAccept(request.Id);
+                ImGui.SameLine();
+                if (ImGui.Button("Decline##" + request.Id))
+                    plugin.Sync.RequestDecline(request.Id);
+            }
+        }
+
+        var notice = plugin.Sync.PairNotice;
+        if (!string.IsNullOrEmpty(notice))
+            ImGui.TextWrapped(notice);
+
+        var code = plugin.Sync.PairCode;
+        ImGui.Text("Your pair code: " + (string.IsNullOrEmpty(code) ? "..." : code));
+        if (!string.IsNullOrEmpty(code) && ImGui.Button("Copy pair code"))
+            ImGui.SetClipboardText(code);
+
+        ImGui.InputText("Add pair", ref addPair, 16);
+        ImGui.SameLine();
+        if (ImGui.Button("Add") && !string.IsNullOrWhiteSpace(addPair))
+        {
+            plugin.Sync.RequestAddPair(addPair);
+            addPair = "";
+        }
+
+        foreach (var row in plugin.Sync.PairsSnapshot())
+        {
+            var note = configuration.PairNotes != null && configuration.PairNotes.TryGetValue(row.Code, out var saved) ? saved : "";
+            ImGui.SetNextItemWidth(160);
+            if (ImGui.InputText("Name##" + row.Code, ref note, 40))
+            {
+                configuration.PairNotes ??= new();
+                if (string.IsNullOrWhiteSpace(note))
+                    configuration.PairNotes.Remove(row.Code);
+                else
+                    configuration.PairNotes[row.Code] = note.Trim();
+                configuration.Save();
+            }
+            ImGui.SameLine();
+            ImGui.Text(row.Code);
+            ImGui.SameLine();
+            ImGui.TextDisabled(PairStatus(row));
+            ImGui.SameLine();
+            if (ImGui.Button((row.PausedByMe ? "Resume##" : "Pause##") + row.Code))
+                plugin.Sync.RequestPause(row.Code, !row.PausedByMe);
+            ImGui.SameLine();
+            if (confirmRemove == row.Code)
+            {
+                if (ImGui.Button("Confirm remove##" + row.Code))
+                {
+                    plugin.Sync.RequestRemovePair(row.Code);
+                    confirmRemove = null;
+                }
+            }
+            else if (ImGui.Button("Remove##" + row.Code))
+            {
+                confirmRemove = row.Code;
+            }
+        }
+    }
+
+    private static string SyncStatusText(SyncStatus status) => status switch
+    {
+        SyncStatus.Off => "Off",
+        SyncStatus.NeedSecret => "Need account ID",
+        SyncStatus.Connecting => "Connecting",
+        SyncStatus.Claiming => "Claiming this character",
+        SyncStatus.InUse => "This character is already in use",
+        SyncStatus.Reclaiming => "Waiting on Lodestone",
+        SyncStatus.Verifying => "Checking Lodestone",
+        SyncStatus.Live => "Live",
+        _ => status.ToString(),
+    };
+
+    private static string PairStatus(PairInfo row)
+    {
+        if (row.PausedByMe && row.PausedByThem)
+            return "Paused";
+        if (row.PausedByMe)
+            return "Paused by you";
+        if (row.PausedByThem)
+            return "Paused by them";
+        if (!row.Mutual)
+            return "Waiting for them to add you";
+        return row.Online ? "Paired, online" : "Paired, offline";
     }
 
     private void DrawVerify(OwnedCharacter[] owned)

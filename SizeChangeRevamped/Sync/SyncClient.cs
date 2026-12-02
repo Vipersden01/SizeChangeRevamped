@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Threading;
 
@@ -17,14 +18,25 @@ public enum SyncStatus
     Live,
 }
 
+public enum SyncPushKind
+{
+    Snapshot,
+    Delta,
+}
+
+public readonly record struct SyncPush(SyncPushKind Kind, SyncProtocol.ScaleEntry[] Entries);
+
 public sealed class SyncClient : IDisposable
 {
-    private const int FrameMs = 33;
-    private const int SilentSessionSeconds = 5;
+    private const int MinSendMs = 50;
+    private const int KeepaliveMs = 10_000;
+    private const float ScaleEpsilon = 0.001f;
+    private const int SilentSessionSeconds = 25;
     private readonly SyncApi api;
     private readonly SyncSecretStore store;
     private readonly Action<string> log;
     private readonly CancellationTokenSource cancel = new();
+    private readonly ManualResetEventSlim wake = new(false);
     private readonly object gate = new();
     private readonly object liveGate = new();
     private readonly Thread pump;
@@ -52,28 +64,56 @@ public sealed class SyncClient : IDisposable
     private long lastBroadcastUnix;
     private OwnedCharacter[] owned = [];
     private bool ownedDirty = true;
+    private bool ownedFailed;
     private bool listVisible;
     private long lastOwnedFetch;
+    private bool helloPending;
+    private long lastSendMs;
+    private float sentScale = float.NaN;
+    private string? addPairCode;
+    private string? removePairCode;
+    private string? pauseCode;
+    private bool pauseValue;
+    private bool pauseRequested;
+    private PairInfo[] pairs = [];
+    private PairRequest[] requests = [];
+    private readonly HashSet<string> seenRequests = new();
+    private string pairCode = "";
+    private bool pairsDirty = true;
+    private bool pairsFailed;
+    private bool pairsVisible;
+    private long lastPairsFetch;
+    private bool requestPairPending;
+    private ulong requestCharId;
+    private string requestName = "";
+    private string requestWorld = "";
+    private string? acceptRequestId;
+    private string? declineRequestId;
+    private readonly Dictionary<byte, SyncProtocol.ScaleEntry[]> snapshotParts = new();
+    private byte snapshotCount;
+    private ulong snapshotSeq;
 
     private UdpClient? udp;
     private Thread? sendThread;
     private Thread? recvThread;
 
-    public SyncClient(string apiBase, string configDirectory, Action<string> log)
+    public SyncClient(string apiBase, string configDirectory, Action<string> log, string secretFileName = SyncSecretStore.DefaultFileName)
     {
         var uri = new Uri(apiBase.TrimEnd('/') + "/");
         api = new SyncApi(uri.GetLeftPart(UriPartial.Authority), uri.Host);
-        store = new SyncSecretStore(configDirectory);
+        store = new SyncSecretStore(configDirectory, secretFileName);
         this.log = log;
         secret = store.Load();
         pump = new Thread(Pump) { IsBackground = true, Name = "SizeChange.Sync" };
         pump.Start();
     }
 
-    public ConcurrentQueue<SyncProtocol.ScaleEntry[]> Updates { get; } = new();
+    public ConcurrentQueue<SyncPush> Updates { get; } = new();
 
     public SyncStatus Status { get; private set; } = SyncStatus.Off;
     public string LastError { get; private set; } = "";
+    public string PairNotice { get; private set; } = "";
+    public ConcurrentQueue<PairRequest> NewRequests { get; } = new();
     public string? PendingCode { get; private set; }
     public bool HasSecret => secret != null;
 
@@ -96,6 +136,55 @@ public sealed class SyncClient : IDisposable
         lock (gate) listVisible = true;
     }
 
+    public string PairCode
+    {
+        get { lock (gate) return pairCode; }
+    }
+
+    public PairInfo[] PairsSnapshot()
+    {
+        lock (gate) return (PairInfo[])pairs.Clone();
+    }
+
+    public PairRequest[] RequestsSnapshot()
+    {
+        lock (gate) return (PairRequest[])requests.Clone();
+    }
+
+    public void NotifyPairsVisible()
+    {
+        lock (gate) pairsVisible = true;
+    }
+
+    public void RequestAddPair(string code) { lock (gate) addPairCode = code; }
+    public void RequestRemovePair(string code) { lock (gate) removePairCode = code; }
+
+    public void RequestPairWith(ulong contentId, string name, string world)
+    {
+        if (contentId == 0)
+            return;
+        lock (gate)
+        {
+            requestCharId = CharacterId.FromContentId(contentId);
+            requestName = name ?? "";
+            requestWorld = world ?? "";
+            requestPairPending = true;
+        }
+    }
+
+    public void RequestAccept(string id) { lock (gate) acceptRequestId = id; }
+    public void RequestDecline(string id) { lock (gate) declineRequestId = id; }
+
+    public void RequestPause(string code, bool paused)
+    {
+        lock (gate)
+        {
+            pauseCode = code;
+            pauseValue = paused;
+            pauseRequested = true;
+        }
+    }
+
     public void SetEnabled(bool on)
     {
         enabled = on;
@@ -107,13 +196,19 @@ public sealed class SyncClient : IDisposable
 
     public void SetLocal(ulong contentId, string name, string world, float scale)
     {
+        var changed = false;
         lock (gate)
         {
+            if (this.contentId != contentId)
+                helloPending = true;
+            changed = float.IsNaN(this.scale) || MathF.Abs(this.scale - scale) > ScaleEpsilon || this.contentId != contentId;
             this.contentId = contentId;
             this.name = name ?? "";
             this.world = world ?? "";
             this.scale = scale;
         }
+        if (changed)
+            wake.Set();
     }
 
     public void NotifyLoggedOut()
@@ -145,9 +240,11 @@ public sealed class SyncClient : IDisposable
     {
         running = false;
         cancel.Cancel();
+        wake.Set();
         StopLive();
         pump.Join(2000);
         api.Dispose();
+        wake.Dispose();
         cancel.Dispose();
     }
 
@@ -201,6 +298,7 @@ public sealed class SyncClient : IDisposable
         }
 
         MaybeRefreshOwned();
+        MaybeRefreshPairs();
 
         if (SessionIsSilent())
         {
@@ -208,8 +306,7 @@ public sealed class SyncClient : IDisposable
             return;
         }
 
-        var current = session;
-        if (current == null || current.ExpiresSoon)
+        if (session == null || session.ExpiresSoon)
         {
             if (secretRejected)
             {
@@ -218,13 +315,9 @@ public sealed class SyncClient : IDisposable
                 return;
             }
 
-            StopLive();
-            SetStatus(SyncStatus.Connecting);
-            byte[]? secretSnap;
-            lock (gate) secretSnap = secret;
             try
             {
-                current = api.CreateSession(secretSnap!, cancel.Token).GetAwaiter().GetResult();
+                OpenSession();
             }
             catch (SyncApiException ex) when (ex.Code == "unauthorized")
             {
@@ -235,13 +328,6 @@ public sealed class SyncClient : IDisposable
                 log("Sync: " + ex.Message);
                 return;
             }
-            lock (gate)
-            {
-                session = current;
-                claimedChar = 0;
-            }
-            secretRejected = false;
-            SetError("");
         }
 
         ulong claimed;
@@ -265,13 +351,8 @@ public sealed class SyncClient : IDisposable
         {
             SetStatus(SyncStatus.Claiming);
             byte[]? secretSnap;
-            uint sessionId;
-            lock (gate)
-            {
-                secretSnap = secret;
-                sessionId = session!.Id;
-            }
-            var result = api.Claim(secretSnap!, sessionId, charId, cancel.Token).GetAwaiter().GetResult();
+            lock (gate) secretSnap = secret;
+            var result = WithSession(open => api.Claim(secretSnap!, open.Id, charId, cancel.Token).GetAwaiter().GetResult());
             if (!result.Owned)
             {
                 lock (gate) blockedChar = charId;
@@ -302,6 +383,16 @@ public sealed class SyncClient : IDisposable
         bool verify;
         bool release;
         bool retry;
+        string? addPair;
+        string? removePair;
+        string? pause;
+        bool pauseOn;
+        bool sendRequest;
+        ulong requestChar;
+        string requestNameSnap;
+        string requestWorldSnap;
+        string? acceptId;
+        string? declineId;
         lock (gate)
         {
             import = importHex;
@@ -316,6 +407,22 @@ public sealed class SyncClient : IDisposable
             releaseRequested = false;
             retry = retryRequested;
             retryRequested = false;
+            addPair = addPairCode;
+            addPairCode = null;
+            removePair = removePairCode;
+            removePairCode = null;
+            pause = pauseRequested ? pauseCode : null;
+            pauseOn = pauseValue;
+            pauseRequested = false;
+            sendRequest = requestPairPending;
+            requestPairPending = false;
+            requestChar = requestCharId;
+            requestNameSnap = requestName;
+            requestWorldSnap = requestWorld;
+            acceptId = acceptRequestId;
+            acceptRequestId = null;
+            declineId = declineRequestId;
+            declineRequestId = null;
         }
 
         if (retry)
@@ -348,6 +455,7 @@ public sealed class SyncClient : IDisposable
                 }
                 secretRejected = false;
                 MarkOwnedDirty();
+                MarkPairsDirty();
                 SetError("");
             }
         }
@@ -373,24 +481,27 @@ public sealed class SyncClient : IDisposable
                 }
                 secretRejected = false;
                 MarkOwnedDirty();
+                MarkPairsDirty();
             });
 
         if (release)
             RunCommand(Status, () =>
             {
                 byte[]? secretSnap;
-                SyncSession? sessionSnap;
                 ulong cid;
                 lock (gate)
                 {
                     secretSnap = secret;
-                    sessionSnap = session;
                     cid = contentId;
                 }
-                if (secretSnap == null || sessionSnap == null || cid == 0)
+                if (secretSnap == null || cid == 0)
                     return;
                 var charId = CharacterId.FromContentId(cid);
-                api.Release(secretSnap, sessionSnap.Id, charId, cancel.Token).GetAwaiter().GetResult();
+                WithSession(open =>
+                {
+                    api.Release(secretSnap, open.Id, charId, cancel.Token).GetAwaiter().GetResult();
+                    return true;
+                });
                 StopLive();
                 lock (gate)
                 {
@@ -404,25 +515,23 @@ public sealed class SyncClient : IDisposable
             RunCommand(SyncStatus.Reclaiming, () =>
             {
                 byte[]? secretSnap;
-                SyncSession? sessionSnap;
                 ulong cid;
                 string charName;
                 string home;
                 lock (gate)
                 {
                     secretSnap = secret;
-                    sessionSnap = session;
                     cid = contentId;
                     charName = name;
                     home = world;
                 }
-                if (secretSnap == null || sessionSnap == null || cid == 0)
+                if (secretSnap == null || cid == 0)
                     throw new SyncApiException(0, "not_ready", "Log in on the character, then try again.");
                 if (string.IsNullOrWhiteSpace(charName) || string.IsNullOrWhiteSpace(home))
                     throw new SyncApiException(0, "not_ready", "The character name or home world was not available yet.");
 
-                var challenge = api.StartReclaim(secretSnap, sessionSnap.Id, CharacterId.FromContentId(cid), charName, home, cancel.Token)
-                    .GetAwaiter().GetResult();
+                var challenge = WithSession(open => api.StartReclaim(secretSnap, open.Id, CharacterId.FromContentId(cid), charName, home, cancel.Token)
+                    .GetAwaiter().GetResult());
                 lock (gate)
                 {
                     reclaimId = challenge.Id;
@@ -456,6 +565,82 @@ public sealed class SyncClient : IDisposable
                     PendingCode = null;
                 }
                 MarkOwnedDirty();
+                SetError("");
+            });
+
+        if (addPair != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.AddPair(secretSnap, addPair.Trim(), cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (removePair != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.RemovePair(secretSnap, removePair, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (pause != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.SetPaused(secretSnap, pause, pauseOn, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (sendRequest)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate)
+                {
+                    secretSnap = secret;
+                    PairNotice = "";
+                }
+                if (secretSnap == null || requestChar == 0)
+                    throw new SyncApiException(0, "not_ready", "Log in on the character, then try again.");
+                api.RequestPair(secretSnap, requestChar, requestNameSnap, requestWorldSnap, cancel.Token).GetAwaiter().GetResult();
+                lock (gate) PairNotice = "Request sent. They need to accept it in their Sync tab.";
+                SetError("");
+            });
+
+        if (acceptId != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.AcceptRequest(secretSnap, acceptId, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (declineId != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.DeclineRequest(secretSnap, declineId, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
                 SetError("");
             });
     }
@@ -494,6 +679,13 @@ public sealed class SyncClient : IDisposable
             udp = client;
             live = true;
             NoteBroadcast();
+            lock (gate)
+            {
+                helloPending = true;
+                sentScale = float.NaN;
+            }
+            ClearSnapshot();
+            wake.Set();
             sendThread = new Thread(() => SendLoop(client, sessionSnap)) { IsBackground = true, Name = "SizeChange.Sync.Send" };
             recvThread = new Thread(() => ReceiveLoop(client, key)) { IsBackground = true, Name = "SizeChange.Sync.Recv" };
             sendThread.Start();
@@ -511,6 +703,7 @@ public sealed class SyncClient : IDisposable
             if (!live && udp == null)
                 return;
             live = false;
+            wake.Set();
             client = udp;
             send = sendThread;
             recv = recvThread;
@@ -531,21 +724,45 @@ public sealed class SyncClient : IDisposable
         {
             try
             {
+                wake.Wait(TimeSpan.FromMilliseconds(KeepaliveMs));
+                wake.Reset();
+                if (!live || !running)
+                    break;
+
+                var elapsed = Environment.TickCount64 - Interlocked.Read(ref lastSendMs);
+                if (elapsed < MinSendMs)
+                    Thread.Sleep((int)(MinSendMs - elapsed));
+
                 ulong cid;
                 float currentScale;
+                bool hello;
+                float previous;
                 lock (gate)
                 {
                     cid = contentId;
                     currentScale = scale;
+                    hello = helloPending;
+                    previous = sentScale;
                 }
-                if (cid != 0)
-                {
-                    var seq = sessionSnap.NextSeq++;
-                    var packet = SyncProtocol.SealPublish(sessionSnap.Key, sessionSnap.Id, seq, CharacterId.FromContentId(cid), currentScale);
-                    client.Send(packet, packet.Length);
-                }
+                if (cid == 0)
+                    continue;
 
-                Thread.Sleep(FrameMs);
+                var changed = float.IsNaN(previous) || MathF.Abs(currentScale - previous) > ScaleEpsilon;
+                var due = Environment.TickCount64 - Interlocked.Read(ref lastSendMs) >= KeepaliveMs;
+                if (!hello && !changed && !due)
+                    continue;
+
+                var flags = (byte)((hello || due) ? SyncProtocol.FlagHello : 0);
+                var seq = sessionSnap.NextSeq++;
+                var packet = SyncProtocol.SealUpdate(sessionSnap.Key, sessionSnap.Id, seq, CharacterId.FromContentId(cid), currentScale, flags);
+                client.Send(packet, packet.Length);
+                Interlocked.Exchange(ref lastSendMs, Environment.TickCount64);
+                lock (gate)
+                {
+                    sentScale = currentScale;
+                    if (hello || due)
+                        helloPending = false;
+                }
             }
             catch (ObjectDisposedException)
             {
@@ -565,11 +782,16 @@ public sealed class SyncClient : IDisposable
             try
             {
                 var packet = client.Receive(ref remoteEndPoint);
-                if (!SyncProtocol.TryOpenBroadcast(key, packet, out var chunk))
+                if (SyncProtocol.TryOpenScales(key, packet, SyncProtocol.TypeSnapshot, out var snapshot))
+                {
+                    NoteBroadcast();
+                    AcceptSnapshot(snapshot);
+                    continue;
+                }
+                if (!SyncProtocol.TryOpenScales(key, packet, SyncProtocol.TypeDelta, out var delta))
                     continue;
                 NoteBroadcast();
-                if (chunk.Entries.Length > 0)
-                    Updates.Enqueue(chunk.Entries);
+                Updates.Enqueue(new SyncPush(SyncPushKind.Delta, delta.Entries));
             }
             catch (ObjectDisposedException)
             {
@@ -582,6 +804,39 @@ public sealed class SyncClient : IDisposable
         }
     }
 
+    private void AcceptSnapshot(SyncProtocol.BroadcastChunk chunk)
+    {
+        lock (snapshotParts)
+        {
+            if (chunk.ChunkIndex == 0)
+            {
+                snapshotParts.Clear();
+                snapshotCount = chunk.ChunkCount;
+                snapshotSeq = chunk.Seq;
+            }
+            if (chunk.ChunkCount != snapshotCount || chunk.Seq != snapshotSeq + chunk.ChunkIndex)
+                return;
+            snapshotParts[chunk.ChunkIndex] = chunk.Entries;
+            if (snapshotParts.Count != snapshotCount)
+                return;
+
+            var combined = new List<SyncProtocol.ScaleEntry>();
+            for (byte i = 0; i < snapshotCount; i++)
+            {
+                if (!snapshotParts.TryGetValue(i, out var part))
+                    return;
+                combined.AddRange(part);
+            }
+            snapshotParts.Clear();
+            Updates.Enqueue(new SyncPush(SyncPushKind.Snapshot, combined.ToArray()));
+        }
+    }
+
+    private void ClearSnapshot()
+    {
+        lock (snapshotParts) snapshotParts.Clear();
+    }
+
     private System.Net.IPEndPoint remoteEndPoint = new(System.Net.IPAddress.Any, 0);
 
     private void MarkOwnedDirty()
@@ -590,10 +845,76 @@ public sealed class SyncClient : IDisposable
         lastOwnedFetch = 0;
     }
 
+    private void MarkPairsDirty()
+    {
+        pairsDirty = true;
+        lastPairsFetch = 0;
+    }
+
+    private void MaybeRefreshPairs()
+    {
+        byte[]? secretSnap;
+        bool dirty;
+        bool failed;
+        bool visible;
+        lock (gate)
+        {
+            if (secret == null || secretRejected)
+                return;
+            secretSnap = secret;
+            dirty = pairsDirty;
+            failed = pairsFailed;
+            visible = pairsVisible;
+        }
+        if (!dirty && !visible && !live)
+            return;
+        var now = UnixNow();
+        if ((failed || !dirty) && now - lastPairsFetch < 10)
+        {
+            lock (gate) pairsVisible = false;
+            return;
+        }
+
+        try
+        {
+            var listed = api.GetPairs(secretSnap!, cancel.Token).GetAwaiter().GetResult();
+            lock (gate)
+            {
+                pairCode = listed.PairCode;
+                pairs = listed.Pairs;
+                var incoming = listed.Requests ?? [];
+                var liveIds = new HashSet<string>();
+                foreach (var row in incoming)
+                {
+                    liveIds.Add(row.Id);
+                    if (seenRequests.Add(row.Id))
+                        NewRequests.Enqueue(row);
+                }
+                seenRequests.RemoveWhere(id => !liveIds.Contains(id));
+                requests = incoming;
+                pairsDirty = false;
+                pairsFailed = false;
+                pairsVisible = false;
+                lastPairsFetch = now;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            lock (gate)
+            {
+                pairsFailed = true;
+                pairsVisible = false;
+                lastPairsFetch = now;
+            }
+            log("Sync: " + ex.Message);
+        }
+    }
+
     private void MaybeRefreshOwned()
     {
         byte[]? secretSnap;
         bool dirty;
+        bool failed;
         bool visible;
         lock (gate)
         {
@@ -601,11 +922,17 @@ public sealed class SyncClient : IDisposable
                 return;
             secretSnap = secret;
             dirty = ownedDirty;
+            failed = ownedFailed;
             visible = listVisible;
         }
         if (!dirty && !visible)
             return;
         var now = UnixNow();
+        if (failed && now - lastOwnedFetch < 10)
+        {
+            lock (gate) listVisible = false;
+            return;
+        }
         if (!dirty && now - lastOwnedFetch < 30)
         {
             lock (gate) listVisible = false;
@@ -619,6 +946,7 @@ public sealed class SyncClient : IDisposable
             {
                 owned = rows;
                 ownedDirty = false;
+                ownedFailed = false;
                 listVisible = false;
                 lastOwnedFetch = now;
             }
@@ -627,10 +955,51 @@ public sealed class SyncClient : IDisposable
         {
             lock (gate)
             {
+                ownedFailed = true;
                 listVisible = false;
                 lastOwnedFetch = now;
             }
             log("Sync: " + ex.Message);
+        }
+    }
+
+    private SyncSession OpenSession()
+    {
+        StopLive();
+        SetStatus(SyncStatus.Connecting);
+        byte[] secretSnap;
+        lock (gate)
+        {
+            if (secret == null)
+                throw new SyncApiException(0, "no_secret", "There is no account ID yet.");
+            secretSnap = secret;
+        }
+        var opened = api.CreateSession(secretSnap, cancel.Token).GetAwaiter().GetResult();
+        lock (gate)
+        {
+            session = opened;
+            claimedChar = 0;
+        }
+        secretRejected = false;
+        SetError("");
+        return opened;
+    }
+
+    /// <summary>
+    /// The server drops a session that never sends UDP. Retry once with a new session
+    /// so a Lodestone move, which takes longer than that, can still finish.
+    /// </summary>
+    private T WithSession<T>(Func<SyncSession, T> call)
+    {
+        var current = session ?? OpenSession();
+        try
+        {
+            return call(current);
+        }
+        catch (SyncApiException ex) when (ex.Code == "not_owner")
+        {
+            DropDeadSession();
+            return call(OpenSession());
         }
     }
 

@@ -27,20 +27,21 @@ public class ProtocolTests
         const ulong charId = 42;
         const float scale = 1.25f;
 
-        var datagram = SyncProtocol.SealPublish(Key, session, seq, charId, scale);
-        Assert.True(SyncProtocol.TryOpenPublish(Key, datagram, out var gotSession, out var gotSeq, out var gotId, out var gotScale));
+        var datagram = SyncProtocol.SealUpdate(Key, session, seq, charId, scale, SyncProtocol.FlagHello);
+        Assert.True(SyncProtocol.TryOpenUpdate(Key, datagram, out var gotSession, out var gotSeq, out var gotId, out var gotScale, out var gotFlags));
         Assert.Equal(session, gotSession);
         Assert.Equal(seq, gotSeq);
         Assert.Equal(charId, gotId);
         Assert.Equal(scale, gotScale);
+        Assert.Equal(SyncProtocol.FlagHello, gotFlags);
 
         var flipped = datagram.ToArray();
         flipped[^1] ^= 0x01;
-        Assert.False(SyncProtocol.TryOpenPublish(Key, flipped, out _, out _, out _, out _));
+        Assert.False(SyncProtocol.TryOpenUpdate(Key, flipped, out _, out _, out _, out _, out _));
 
         var wrongKey = Enumerable.Repeat((byte)0x22, 32).ToArray();
-        Assert.False(SyncProtocol.TryOpenPublish(wrongKey, datagram, out _, out _, out _, out _));
-        Assert.False(SyncProtocol.TryOpenBroadcast(Key, datagram, out _));
+        Assert.False(SyncProtocol.TryOpenUpdate(wrongKey, datagram, out _, out _, out _, out _, out _));
+        Assert.False(SyncProtocol.TryOpenScales(Key, datagram, SyncProtocol.TypeSnapshot, out _));
     }
 
     [Fact]
@@ -51,13 +52,13 @@ public class ProtocolTests
             .ToArray();
 
         ulong seq = 9;
-        var datagrams = SyncProtocol.SealBroadcast(Key, 7, ref seq, entries);
+        var datagrams = SyncProtocol.SealScales(Key, SyncProtocol.TypeSnapshot, 7, ref seq, entries);
         Assert.Equal(2, datagrams.Length);
         Assert.Equal(11UL, seq);
         Assert.All(datagrams, d => Assert.InRange(d.Length, 1, SyncProtocol.MaxDatagram));
 
-        Assert.True(SyncProtocol.TryOpenBroadcast(Key, datagrams[0], out var first));
-        Assert.True(SyncProtocol.TryOpenBroadcast(Key, datagrams[1], out var second));
+        Assert.True(SyncProtocol.TryOpenScales(Key, datagrams[0], SyncProtocol.TypeSnapshot, out var first));
+        Assert.True(SyncProtocol.TryOpenScales(Key, datagrams[1], SyncProtocol.TypeSnapshot, out var second));
         Assert.Equal((byte)0, first.ChunkIndex);
         Assert.Equal((byte)1, second.ChunkIndex);
         Assert.Equal((byte)2, first.ChunkCount);
@@ -68,16 +69,16 @@ public class ProtocolTests
 
         var replayed = datagrams[0].ToArray();
         replayed[^1] ^= 0xff;
-        Assert.False(SyncProtocol.TryOpenBroadcast(Key, replayed, out _));
+        Assert.False(SyncProtocol.TryOpenScales(Key, replayed, SyncProtocol.TypeSnapshot, out _));
     }
 
     [Fact]
     public void Empty_broadcast_is_one_chunk()
     {
         ulong seq = 3;
-        var datagrams = SyncProtocol.SealBroadcast(Key, 1, ref seq, Array.Empty<SyncProtocol.ScaleEntry>());
+        var datagrams = SyncProtocol.SealScales(Key, SyncProtocol.TypeDelta, 1, ref seq, Array.Empty<SyncProtocol.ScaleEntry>());
         Assert.Single(datagrams);
-        Assert.True(SyncProtocol.TryOpenBroadcast(Key, datagrams[0], out var chunk));
+        Assert.True(SyncProtocol.TryOpenScales(Key, datagrams[0], SyncProtocol.TypeDelta, out var chunk));
         Assert.Empty(chunk.Entries);
         Assert.Equal((byte)1, chunk.ChunkCount);
     }
@@ -92,8 +93,8 @@ public class ProtocolTests
         Assert.NotNull(workspace);
         var paths = new[]
         {
-            Path.Combine(workspace!, "SizeChangeRevamped", "SizeChange.Protocol.Tests", "vectors", "v2.json"),
-            Path.Combine(workspace!, "SizeChangeServer", "tests", "vectors", "v2.json"),
+            Path.Combine(workspace!, "SizeChangeRevamped", "SizeChange.Protocol.Tests", "vectors", "v3.json"),
+            Path.Combine(workspace!, "SizeChangeServer", "tests", "vectors", "v3.json"),
         };
         foreach (var path in paths)
         {
@@ -123,7 +124,7 @@ public static class Vectors
         var key = Enumerable.Repeat((byte)0x11, 32).ToArray();
         const ulong contentId = 0x1122334455667788UL;
         var charId = CharacterId.Compute(contentId);
-        var publish = SyncProtocol.SealPublish(key, 0x01020304, 1, charId, 1.25f);
+        var publish = SyncProtocol.SealUpdate(key, 0x01020304, 1, charId, 1.25f, 0);
 
         var entries = new[]
         {
@@ -131,13 +132,15 @@ public static class Vectors
             new SyncProtocol.ScaleEntry(CharacterId.Compute(99), 0.5f),
         };
         ulong seq = 3;
-        var broadcast = SyncProtocol.SealBroadcast(key, 7, ref seq, entries);
+        var broadcast = SyncProtocol.SealScales(key, SyncProtocol.TypeSnapshot, 7, ref seq, entries);
+        ulong deltaSeq = 11;
+        var delta = SyncProtocol.SealScales(key, SyncProtocol.TypeDelta, 7, ref deltaSeq, new[] { new SyncProtocol.ScaleEntry(charId, 0f) });
 
         var many = Enumerable.Range(0, SyncProtocol.MaxEntriesPerChunk + 1)
             .Select(i => new SyncProtocol.ScaleEntry((ulong)(1000 + i), 0.25f))
             .ToArray();
         ulong manySeq = 20;
-        var chunks = SyncProtocol.SealBroadcast(key, 8, ref manySeq, many);
+        var chunks = SyncProtocol.SealScales(key, SyncProtocol.TypeSnapshot, 8, ref manySeq, many);
 
         var tampered = publish.ToArray();
         tampered[^1] ^= 0x01;
@@ -150,6 +153,7 @@ public static class Vectors
                 key = Hex.Encode(key),
                 sessionId = 0x01020304,
                 seq = 1,
+                flags = 0,
                 charId = charId.ToString(),
                 scale = 1.25,
                 datagram = Hex.Encode(publish),
@@ -161,6 +165,12 @@ public static class Vectors
                 seq = 3,
                 entries = entries.Select(e => new { charId = e.CharId.ToString(), scale = e.Scale }).ToArray(),
                 datagrams = broadcast.Select(static d => Hex.Encode(d)).ToArray(),
+            },
+            delta = new
+            {
+                key = Hex.Encode(key),
+                datagram = Hex.Encode(delta[0]),
+                charId = charId.ToString(),
             },
             chunked = new
             {
@@ -183,11 +193,17 @@ public static class Vectors
         var publish = root.GetProperty("publish");
         var key = Hex.Decode(publish.GetProperty("key").GetString()!);
         var datagram = Hex.Decode(publish.GetProperty("datagram").GetString()!);
-        Assert.True(SyncProtocol.TryOpenPublish(key, datagram, out _, out _, out var id, out var scale));
+        Assert.True(SyncProtocol.TryOpenUpdate(key, datagram, out _, out _, out var id, out var scale, out var flags));
         Assert.Equal(ulong.Parse(publish.GetProperty("charId").GetString()!), id);
         Assert.Equal(1.25f, scale);
+        Assert.Equal(0, flags);
 
         var tampered = Hex.Decode(root.GetProperty("tamperedPublish").GetString()!);
-        Assert.False(SyncProtocol.TryOpenPublish(key, tampered, out _, out _, out _, out _));
+        Assert.False(SyncProtocol.TryOpenUpdate(key, tampered, out _, out _, out _, out _, out _));
+
+        var delta = root.GetProperty("delta");
+        var deltaBytes = Hex.Decode(delta.GetProperty("datagram").GetString()!);
+        Assert.True(SyncProtocol.TryOpenScales(key, deltaBytes, SyncProtocol.TypeDelta, out var cleared));
+        Assert.Equal(0f, cleared.Entries[0].Scale);
     }
 }

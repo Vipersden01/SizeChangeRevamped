@@ -4,15 +4,18 @@ namespace SizeChange.Sync;
 
 public static class SyncProtocol
 {
-    public const ushort Version = 2;
-    public const byte TypePublish = 1;
-    public const byte TypeBroadcast = 2;
+    public const ushort Version = 3;
+    public const byte TypeUpdate = 1;
+    public const byte TypeSnapshot = 2;
+    public const byte TypeDelta = 4;
+    public const byte FlagHello = 1;
     public const byte DirectionClientToServer = 0;
     public const byte DirectionServerToClient = 1;
 
     public const int HeaderSize = 15;
     public const int MaxDatagram = 1200;
     public const int EntrySize = 12;
+    public const int UpdateSize = 13;
     public const int BroadcastPrefix = 4;
     public const int MaxPlaintext = MaxDatagram - HeaderSize - SyncCrypto.TagSize;
     public const int MaxEntriesPerChunk = (MaxPlaintext - BroadcastPrefix) / EntrySize;
@@ -26,30 +29,33 @@ public static class SyncProtocol
         byte ChunkCount,
         ScaleEntry[] Entries);
 
-    public static byte[] SealPublish(ReadOnlySpan<byte> key, uint sessionId, ulong seq, ulong charId, float scale)
+    public static byte[] SealUpdate(ReadOnlySpan<byte> key, uint sessionId, ulong seq, ulong charId, float scale, byte flags)
     {
-        Span<byte> plain = stackalloc byte[EntrySize];
+        Span<byte> plain = stackalloc byte[UpdateSize];
         BinaryPrimitives.WriteUInt64LittleEndian(plain, charId);
         BinaryPrimitives.WriteSingleLittleEndian(plain[8..], scale);
-        return SealDatagram(key, TypePublish, sessionId, seq, DirectionClientToServer, plain);
+        plain[12] = flags;
+        return SealDatagram(key, TypeUpdate, sessionId, seq, DirectionClientToServer, plain);
     }
 
-    public static bool TryOpenPublish(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, out uint sessionId, out ulong seq, out ulong charId, out float scale)
+    public static bool TryOpenUpdate(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, out uint sessionId, out ulong seq, out ulong charId, out float scale, out byte flags)
     {
         sessionId = 0;
         seq = 0;
         charId = 0;
         scale = 0;
-        if (!TryOpen(key, datagram, TypePublish, DirectionClientToServer, out sessionId, out seq, out var plain))
+        flags = 0;
+        if (!TryOpen(key, datagram, TypeUpdate, DirectionClientToServer, out sessionId, out seq, out var plain))
             return false;
-        if (plain.Length != EntrySize)
+        if (plain.Length != UpdateSize)
             return false;
         charId = BinaryPrimitives.ReadUInt64LittleEndian(plain);
         scale = BinaryPrimitives.ReadSingleLittleEndian(plain[8..]);
+        flags = plain[12];
         return true;
     }
 
-    public static byte[][] SealBroadcast(ReadOnlySpan<byte> key, uint sessionId, ref ulong seq, IReadOnlyList<ScaleEntry> entries)
+    public static byte[][] SealScales(ReadOnlySpan<byte> key, byte type, uint sessionId, ref ulong seq, IReadOnlyList<ScaleEntry> entries)
     {
         var count = entries.Count;
         var chunks = count == 0 ? 1 : (count + MaxEntriesPerChunk - 1) / MaxEntriesPerChunk;
@@ -72,17 +78,17 @@ public static class SyncProtocol
                 BinaryPrimitives.WriteSingleLittleEndian(plain.AsSpan(at + 8), entries[offset + e].Scale);
             }
 
-            datagrams[i] = SealDatagram(key, TypeBroadcast, sessionId, seq, DirectionServerToClient, plain);
+            datagrams[i] = SealDatagram(key, type, sessionId, seq, DirectionServerToClient, plain);
             seq++;
         }
 
         return datagrams;
     }
 
-    public static bool TryOpenBroadcast(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, out BroadcastChunk chunk)
+    public static bool TryOpenScales(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, byte expectedType, out BroadcastChunk chunk)
     {
         chunk = default;
-        if (!TryOpen(key, datagram, TypeBroadcast, DirectionServerToClient, out var sessionId, out var seq, out var plain))
+        if (!TryOpen(key, datagram, expectedType, DirectionServerToClient, out var sessionId, out var seq, out var plain))
             return false;
         if (plain.Length < BroadcastPrefix)
             return false;

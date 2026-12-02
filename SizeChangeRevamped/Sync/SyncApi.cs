@@ -33,6 +33,12 @@ public readonly record struct ClaimResult(bool Owned, bool Verified);
 
 public readonly record struct OwnedCharacter(ulong CharId, bool Verified);
 
+public readonly record struct PairInfo(string Code, bool Mutual, bool PausedByMe, bool PausedByThem, bool Online);
+
+public readonly record struct PairRequest(string Id, string Name, string World);
+
+public readonly record struct PairList(string PairCode, PairInfo[] Pairs, PairRequest[] Requests);
+
 public readonly record struct ReclaimChallenge(string Id, string Code, long ExpiresAt);
 
 public sealed class SyncApi : IDisposable
@@ -57,7 +63,7 @@ public sealed class SyncApi : IDisposable
         Post(null, "v2/secrets", "{}", cancel, root => Hex.Decode(Required(root, "secret")));
 
     public Task<SyncSession> CreateSession(byte[] secret, CancellationToken cancel) =>
-        Post(secret, "v2/sessions", "{}", cancel, root => new SyncSession(
+        Post(secret, "v2/sessions", "{\"protocol\":3}", cancel, root => new SyncSession(
             root.GetProperty("sessionId").GetUInt32(),
             Hex.Decode(Required(root, "sessionKey")),
             root.GetProperty("expiresAt").GetInt64(),
@@ -97,6 +103,30 @@ public sealed class SyncApi : IDisposable
     public Task VerifyReclaim(byte[] secret, string reclaimId, CancellationToken cancel) =>
         Post(secret, "v2/reclaims/" + reclaimId + "/verify", "{}", cancel, _ => true);
 
+    public Task<PairList> GetPairs(byte[] secret, CancellationToken cancel) =>
+        Send(secret, HttpMethod.Get, "v2/pairs", "", cancel, ReadPairs);
+
+    public Task AddPair(byte[] secret, string pairCode, CancellationToken cancel) =>
+        Post(secret, "v2/pairs", JsonSerializer.Serialize(new { pairCode }), cancel, _ => true);
+
+    public Task RequestPair(byte[] secret, ulong charId, string name, string world, CancellationToken cancel)
+    {
+        var payload = JsonSerializer.Serialize(new { charId = charId.ToString(), name, world });
+        return Post(secret, "v2/pairs/requests", payload, cancel, _ => true);
+    }
+
+    public Task AcceptRequest(byte[] secret, string id, CancellationToken cancel) =>
+        Post(secret, "v2/pairs/requests/" + Uri.EscapeDataString(id) + "/accept", "{}", cancel, _ => true);
+
+    public Task DeclineRequest(byte[] secret, string id, CancellationToken cancel) =>
+        Post(secret, "v2/pairs/requests/" + Uri.EscapeDataString(id) + "/decline", "{}", cancel, _ => true);
+
+    public Task RemovePair(byte[] secret, string pairCode, CancellationToken cancel) =>
+        Send(secret, HttpMethod.Delete, "v2/pairs/" + Uri.EscapeDataString(pairCode), "", cancel, _ => true);
+
+    public Task SetPaused(byte[] secret, string pairCode, bool paused, CancellationToken cancel) =>
+        Post(secret, "v2/pairs/" + Uri.EscapeDataString(pairCode) + "/pause", JsonSerializer.Serialize(new { paused }), cancel, _ => true);
+
     public Task<byte[]> Rotate(byte[] secret, CancellationToken cancel) =>
         Post(secret, "v2/secrets/rotate", "{}", cancel, root => Hex.Decode(Required(root, "secret")));
 
@@ -125,15 +155,52 @@ public sealed class SyncApi : IDisposable
         return rows.ToArray();
     }
 
+    private static PairList ReadPairs(JsonElement root)
+    {
+        var code = root.TryGetProperty("pairCode", out var own) ? own.GetString() ?? "" : "";
+        var rows = new List<PairInfo>();
+        if (root.TryGetProperty("pairs", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in list.EnumerateArray())
+            {
+                var pairCode = item.GetProperty("pairCode").GetString();
+                if (string.IsNullOrEmpty(pairCode))
+                    continue;
+                rows.Add(new PairInfo(
+                    pairCode,
+                    Flag(item, "mutual"),
+                    Flag(item, "pausedByMe"),
+                    Flag(item, "pausedByThem"),
+                    Flag(item, "online")));
+            }
+        }
+        var requests = new List<PairRequest>();
+        if (root.TryGetProperty("requests", out var incoming) && incoming.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in incoming.EnumerateArray())
+            {
+                var id = item.TryGetProperty("id", out var idValue) ? idValue.GetString() : null;
+                if (string.IsNullOrEmpty(id))
+                    continue;
+                var name = item.TryGetProperty("name", out var nameValue) ? nameValue.GetString() ?? "" : "";
+                var world = item.TryGetProperty("world", out var worldValue) ? worldValue.GetString() ?? "" : "";
+                requests.Add(new PairRequest(id, name, world));
+            }
+        }
+        return new PairList(code, rows.ToArray(), requests.ToArray());
+    }
+
+    private static bool Flag(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+
     private Task<T> Post<T>(byte[]? secret, string path, string json, CancellationToken cancel, Func<JsonElement, T> read) =>
         Send(secret, HttpMethod.Post, path, json, cancel, read);
 
     private async Task<T> Send<T>(byte[]? secret, HttpMethod method, string path, string json, CancellationToken cancel, Func<JsonElement, T> read)
     {
-        using var request = new HttpRequestMessage(method, path)
-        {
-            Content = new StringContent(json, Encoding.UTF8, "application/json"),
-        };
+        using var request = new HttpRequestMessage(method, path);
+        if (method != HttpMethod.Get)
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
         if (secret != null)
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Hex.Encode(secret));
 
@@ -182,6 +249,12 @@ public sealed class SyncApi : IDisposable
             "lodestone_unavailable" => "Lodestone could not be reached. Try again in a moment.",
             "rate_limited" => "Too many attempts. Wait a few minutes and try again.",
             "unauthorized" => "That account ID was rejected. Import the account ID from your other PC, or rotate it there.",
+            "not_owner" => "The sync session expired. Try again.",
+            "upgrade_required" => "Update Size Change Revamped to keep syncing.",
+            "pair_not_found" => "There is no account with that pair code.",
+            "pair_self" => "That is your own pair code.",
+            "pair_limit" => "This account already has 200 pairs.",
+            "request_not_found" => "That pair request is no longer there.",
             _ => "Sync server returned " + code + ".",
         };
         return new SyncApiException(status, code, message);
