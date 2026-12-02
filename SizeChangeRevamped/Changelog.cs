@@ -6,6 +6,13 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.5.1",
+        [
+            "Changing zones or instances puts you at your size right away instead of growing into it.",
+            "Your hitbox now matches your size.",
+            "Slow growing and shrinking now shows smoothly for people you sync with.",
+            "The \"Request sent\" message goes away once they accept.",
+        ]),
         new("2.0.5.0",
         [
             "Sync now uses pairs. You and the other person both add each other's pair code from the Sync tab, extending soon.",

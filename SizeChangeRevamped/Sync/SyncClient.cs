@@ -30,7 +30,7 @@ public sealed class SyncClient : IDisposable
 {
     private const int MinSendMs = 50;
     private const int KeepaliveMs = 10_000;
-    private const float ScaleEpsilon = 0.001f;
+    private const float SendEpsilon = 0.0001f;
     private const int SilentSessionSeconds = 25;
     private readonly SyncApi api;
     private readonly SyncSecretStore store;
@@ -70,6 +70,8 @@ public sealed class SyncClient : IDisposable
     private bool helloPending;
     private long lastSendMs;
     private float sentScale = float.NaN;
+    private int noticeMutual;
+    private long noticeSince;
     private string? addPairCode;
     private string? removePairCode;
     private string? pauseCode;
@@ -201,7 +203,7 @@ public sealed class SyncClient : IDisposable
         {
             if (this.contentId != contentId)
                 helloPending = true;
-            changed = float.IsNaN(this.scale) || MathF.Abs(this.scale - scale) > ScaleEpsilon || this.contentId != contentId;
+            changed = this.contentId != contentId || float.IsNaN(sentScale) || MathF.Abs(scale - sentScale) > SendEpsilon;
             this.contentId = contentId;
             this.name = name ?? "";
             this.world = world ?? "";
@@ -616,7 +618,16 @@ public sealed class SyncClient : IDisposable
                 if (secretSnap == null || requestChar == 0)
                     throw new SyncApiException(0, "not_ready", "Log in on the character, then try again.");
                 api.RequestPair(secretSnap, requestChar, requestNameSnap, requestWorldSnap, cancel.Token).GetAwaiter().GetResult();
-                lock (gate) PairNotice = "Request sent. They need to accept it in their Sync tab.";
+                lock (gate)
+                {
+                    var mutual = 0;
+                    foreach (var row in pairs)
+                        if (row.Mutual) mutual++;
+                    noticeMutual = mutual;
+                    noticeSince = UnixNow();
+                    PairNotice = "Request sent. They need to accept it in their Sync tab.";
+                }
+                MarkPairsDirty();
                 SetError("");
             });
 
@@ -747,7 +758,7 @@ public sealed class SyncClient : IDisposable
                 if (cid == 0)
                     continue;
 
-                var changed = float.IsNaN(previous) || MathF.Abs(currentScale - previous) > ScaleEpsilon;
+                var changed = float.IsNaN(previous) || MathF.Abs(currentScale - previous) > SendEpsilon;
                 var due = Environment.TickCount64 - Interlocked.Read(ref lastSendMs) >= KeepaliveMs;
                 if (!hello && !changed && !due)
                     continue;
@@ -892,6 +903,14 @@ public sealed class SyncClient : IDisposable
                 }
                 seenRequests.RemoveWhere(id => !liveIds.Contains(id));
                 requests = incoming;
+                if (PairNotice.Length > 0)
+                {
+                    var mutual = 0;
+                    foreach (var row in pairs)
+                        if (row.Mutual) mutual++;
+                    if (mutual > noticeMutual || now - noticeSince >= 60)
+                        PairNotice = "";
+                }
                 pairsDirty = false;
                 pairsFailed = false;
                 pairsVisible = false;

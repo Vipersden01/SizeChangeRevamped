@@ -31,6 +31,8 @@ struct SCCharacterState {
     public bool Outside;
     public bool AwaitLoad;
     public long OutsideStableSince;
+    public float BaseHitbox;
+    public float LastHitbox;
 }
 
 public sealed class Plugin : IDalamudPlugin
@@ -531,8 +533,7 @@ public sealed class Plugin : IDalamudPlugin
 
         float healthFactor = HealthFactor(actor, growFromDamage, disable);
         float target = charState.BaseScale * healthFactor;
-        float from = charState.HasWritten ? charState.LastWritten : observed;
-        float scale = float.Lerp(from, target, Configuration.Speed);
+        float scale = charState.HasWritten ? float.Lerp(charState.LastWritten, target, Configuration.Speed) : target;
         WriteScale(actor, draw, ref charState, scale, healthFactor);
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;
         if (isLocalPlayer)
@@ -561,8 +562,18 @@ public sealed class Plugin : IDalamudPlugin
 
     private unsafe void WriteScale(Character* actor, CharacterBase* draw, ref SCCharacterState charState, float scale, float healthFactor)
     {
+        float radius = actor->HitboxRadius;
+        if (charState.BaseHitbox <= ScaleEpsilon || MathF.Abs(radius - charState.LastHitbox) > ScaleEpsilon)
+        {
+            float used = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+            charState.BaseHitbox = radius / used;
+        }
+
         draw->Scale = new Vector3(scale, scale, scale);
         actor->Scale = scale;
+        float hitbox = charState.BaseHitbox * scale;
+        actor->HitboxRadius = hitbox;
+        charState.LastHitbox = hitbox;
         charState.LastWritten = scale;
         charState.LastObserved = scale;
         charState.LastHealthFactor = healthFactor;
