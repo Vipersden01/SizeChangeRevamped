@@ -15,6 +15,8 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.Gui.ContextMenu;
+using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Utility;
 
 namespace SizeChange;
@@ -40,6 +42,8 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IPluginLog Logger { get; private set; } = null!;
+    [PluginService] internal static IContextMenu ContextMenu { get; private set; } = null!;
+    [PluginService] internal static INotificationManager Notification { get; private set; } = null!;
 
     private const string CommandName_SizeChange = "/scr";
     private const string CommandName_Scale = "/scale";
@@ -74,6 +78,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Framework.Update += OnFrameworkUpdate;
         ClientState.Logout += OnLogout;
+        ContextMenu.OnMenuOpened += OnMenuOpened;
 
         ConfigWindow = new ConfigWindow(this);
         WindowSystem.AddWindow(ConfigWindow);
@@ -121,6 +126,43 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnLogout(int type, int code) => Sync.NotifyLoggedOut();
 
+    private unsafe void OnMenuOpened(IMenuOpenedArgs args)
+    {
+        if (!Configuration.Sync || args.MenuType != ContextMenuType.Default)
+            return;
+        if (args.Target is not MenuTargetDefault target || target.TargetContentId == 0)
+            return;
+        var self = ObjectTable.LocalPlayer;
+        if (self != null && ((Character*)self.Address)->ContentId == target.TargetContentId)
+            return;
+
+        var contentId = target.TargetContentId;
+        var name = self?.Name.TextValue ?? "";
+        var world = self is IPlayerCharacter pc ? HomeWorldName(pc) : "";
+        args.AddMenuItem(new MenuItem
+        {
+            Name = "Request sync pair",
+            PrefixChar = 'S',
+            OnClicked = _ => Sync.RequestPairWith(contentId, name, world),
+        });
+    }
+
+    private void ShowPairRequests()
+    {
+        while (Sync.NewRequests.TryDequeue(out var request))
+        {
+            var who = string.IsNullOrWhiteSpace(request.Name) ? "Someone" : request.Name.Trim();
+            if (!string.IsNullOrWhiteSpace(request.World))
+                who += " @ " + request.World.Trim();
+            Notification.AddNotification(new Notification
+            {
+                Title = "Size Change Revamped",
+                Content = who + " wants to sync scales. Open /scr to accept.",
+                Type = NotificationType.Info,
+            });
+        }
+    }
+
     private const string LocalSyncApi = "http://127.0.0.1:8787";
     private const string LocalSyncSecretFile = "sync_secret.local.txt";
 
@@ -162,6 +204,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
         Sync.Dispose();
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
@@ -294,6 +337,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private unsafe void OnFrameworkUpdate(IFramework framework)
     {
+        ShowPairRequests();
         bool disable = (ClientState.IsPvP || !Configuration.Enable|| (Configuration.OnlyActiveInCombat && !Condition[ConditionFlag.InCombat]));
         var player = ObjectTable.LocalPlayer;
         if (player == null) return;

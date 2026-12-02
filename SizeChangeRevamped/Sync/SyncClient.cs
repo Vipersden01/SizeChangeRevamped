@@ -76,11 +76,19 @@ public sealed class SyncClient : IDisposable
     private bool pauseValue;
     private bool pauseRequested;
     private PairInfo[] pairs = [];
+    private PairRequest[] requests = [];
+    private readonly HashSet<string> seenRequests = new();
     private string pairCode = "";
     private bool pairsDirty = true;
     private bool pairsFailed;
     private bool pairsVisible;
     private long lastPairsFetch;
+    private bool requestPairPending;
+    private ulong requestCharId;
+    private string requestName = "";
+    private string requestWorld = "";
+    private string? acceptRequestId;
+    private string? declineRequestId;
     private readonly Dictionary<byte, SyncProtocol.ScaleEntry[]> snapshotParts = new();
     private byte snapshotCount;
     private ulong snapshotSeq;
@@ -104,6 +112,8 @@ public sealed class SyncClient : IDisposable
 
     public SyncStatus Status { get; private set; } = SyncStatus.Off;
     public string LastError { get; private set; } = "";
+    public string PairNotice { get; private set; } = "";
+    public ConcurrentQueue<PairRequest> NewRequests { get; } = new();
     public string? PendingCode { get; private set; }
     public bool HasSecret => secret != null;
 
@@ -136,6 +146,11 @@ public sealed class SyncClient : IDisposable
         lock (gate) return (PairInfo[])pairs.Clone();
     }
 
+    public PairRequest[] RequestsSnapshot()
+    {
+        lock (gate) return (PairRequest[])requests.Clone();
+    }
+
     public void NotifyPairsVisible()
     {
         lock (gate) pairsVisible = true;
@@ -143,6 +158,22 @@ public sealed class SyncClient : IDisposable
 
     public void RequestAddPair(string code) { lock (gate) addPairCode = code; }
     public void RequestRemovePair(string code) { lock (gate) removePairCode = code; }
+
+    public void RequestPairWith(ulong contentId, string name, string world)
+    {
+        if (contentId == 0)
+            return;
+        lock (gate)
+        {
+            requestCharId = CharacterId.FromContentId(contentId);
+            requestName = name ?? "";
+            requestWorld = world ?? "";
+            requestPairPending = true;
+        }
+    }
+
+    public void RequestAccept(string id) { lock (gate) acceptRequestId = id; }
+    public void RequestDecline(string id) { lock (gate) declineRequestId = id; }
 
     public void RequestPause(string code, bool paused)
     {
@@ -356,6 +387,12 @@ public sealed class SyncClient : IDisposable
         string? removePair;
         string? pause;
         bool pauseOn;
+        bool sendRequest;
+        ulong requestChar;
+        string requestNameSnap;
+        string requestWorldSnap;
+        string? acceptId;
+        string? declineId;
         lock (gate)
         {
             import = importHex;
@@ -377,6 +414,15 @@ public sealed class SyncClient : IDisposable
             pause = pauseRequested ? pauseCode : null;
             pauseOn = pauseValue;
             pauseRequested = false;
+            sendRequest = requestPairPending;
+            requestPairPending = false;
+            requestChar = requestCharId;
+            requestNameSnap = requestName;
+            requestWorldSnap = requestWorld;
+            acceptId = acceptRequestId;
+            acceptRequestId = null;
+            declineId = declineRequestId;
+            declineRequestId = null;
         }
 
         if (retry)
@@ -554,6 +600,46 @@ public sealed class SyncClient : IDisposable
                 if (secretSnap == null)
                     return;
                 api.SetPaused(secretSnap, pause, pauseOn, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (sendRequest)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate)
+                {
+                    secretSnap = secret;
+                    PairNotice = "";
+                }
+                if (secretSnap == null || requestChar == 0)
+                    throw new SyncApiException(0, "not_ready", "Log in on the character, then try again.");
+                api.RequestPair(secretSnap, requestChar, requestNameSnap, requestWorldSnap, cancel.Token).GetAwaiter().GetResult();
+                lock (gate) PairNotice = "Request sent. They need to accept it in their Sync tab.";
+                SetError("");
+            });
+
+        if (acceptId != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.AcceptRequest(secretSnap, acceptId, cancel.Token).GetAwaiter().GetResult();
+                MarkPairsDirty();
+                SetError("");
+            });
+
+        if (declineId != null)
+            RunCommand(Status, () =>
+            {
+                byte[]? secretSnap;
+                lock (gate) secretSnap = secret;
+                if (secretSnap == null)
+                    return;
+                api.DeclineRequest(secretSnap, declineId, cancel.Token).GetAwaiter().GetResult();
                 MarkPairsDirty();
                 SetError("");
             });
@@ -780,7 +866,7 @@ public sealed class SyncClient : IDisposable
             failed = pairsFailed;
             visible = pairsVisible;
         }
-        if (!dirty && !visible)
+        if (!dirty && !visible && !live)
             return;
         var now = UnixNow();
         if ((failed || !dirty) && now - lastPairsFetch < 10)
@@ -796,6 +882,16 @@ public sealed class SyncClient : IDisposable
             {
                 pairCode = listed.PairCode;
                 pairs = listed.Pairs;
+                var incoming = listed.Requests ?? [];
+                var liveIds = new HashSet<string>();
+                foreach (var row in incoming)
+                {
+                    liveIds.Add(row.Id);
+                    if (seenRequests.Add(row.Id))
+                        NewRequests.Enqueue(row);
+                }
+                seenRequests.RemoveWhere(id => !liveIds.Contains(id));
+                requests = incoming;
                 pairsDirty = false;
                 pairsFailed = false;
                 pairsVisible = false;

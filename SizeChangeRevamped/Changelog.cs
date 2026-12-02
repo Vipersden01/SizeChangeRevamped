@@ -10,6 +10,7 @@ public static class Changelog
         [
             "Sync now uses pairs. You and the other person both add each other's pair code from the Sync tab, extending soon.",
             "Your scale is sent when it changes, instead of all the time.",
+            "Right-click a player and choose Request sync pair. They accept it in their Sync tab.",
         ]),
         new("2.0.0.0",
         [

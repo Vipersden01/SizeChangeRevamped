@@ -262,6 +262,29 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Text("Pairs");
         ImGui.TextWrapped("Only people you pair with, who also pair with you, can see your scale.");
 
+        var requests = plugin.Sync.RequestsSnapshot();
+        if (requests.Length > 0)
+        {
+            ImGui.Text("Pair requests");
+            foreach (var request in requests)
+            {
+                var who = string.IsNullOrWhiteSpace(request.Name) ? "Someone" : request.Name.Trim();
+                if (!string.IsNullOrWhiteSpace(request.World))
+                    who += " @ " + request.World.Trim();
+                ImGui.Text(who);
+                ImGui.SameLine();
+                if (ImGui.Button("Accept##" + request.Id))
+                    plugin.Sync.RequestAccept(request.Id);
+                ImGui.SameLine();
+                if (ImGui.Button("Decline##" + request.Id))
+                    plugin.Sync.RequestDecline(request.Id);
+            }
+        }
+
+        var notice = plugin.Sync.PairNotice;
+        if (!string.IsNullOrEmpty(notice))
+            ImGui.TextWrapped(notice);
+
         var code = plugin.Sync.PairCode;
         ImGui.Text("Your pair code: " + (string.IsNullOrEmpty(code) ? "..." : code));
         if (!string.IsNullOrEmpty(code) && ImGui.Button("Copy pair code"))
