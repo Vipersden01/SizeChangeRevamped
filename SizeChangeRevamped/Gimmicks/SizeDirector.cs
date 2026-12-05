@@ -20,7 +20,8 @@ internal sealed class SizeDirector
 
     public void RememberPreDuty()
     {
-        preDuty = Current;
+        var buffed = plugin.OverAspected.Applied;
+        preDuty = buffed > 0.0001f ? Current / buffed : Current;
         theftTotal = 0f;
     }
 
@@ -35,6 +36,7 @@ internal sealed class SizeDirector
         if (preDuty is not float scale)
             return false;
         SetScale(scale + theftTotal);
+        plugin.OverAspected.OnSizeReset();
         preDuty = null;
         theftTotal = 0f;
         return true;

@@ -27,13 +27,14 @@ public static class SyncProtocol
     public const int EntrySize = 12;
     public const int UpdateSize = 13;
     public const int ActionSize = 26;
+    public const int MaxActionName = 32;
     public const int BroadcastPrefix = 4;
     public const int MaxPlaintext = MaxDatagram - HeaderSize - SyncCrypto.TagSize;
     public const int MaxEntriesPerChunk = (MaxPlaintext - BroadcastPrefix) / EntrySize;
 
     public readonly record struct ScaleEntry(ulong CharId, float Scale);
 
-    public readonly record struct Action(uint RequestId, ulong FromChar, ulong ToChar, byte Kind, byte Reason, float Amount);
+    public readonly record struct Action(uint RequestId, ulong FromChar, ulong ToChar, byte Kind, byte Reason, float Amount, string Name = "");
 
     public readonly record struct BroadcastChunk(
         uint SessionId,
@@ -129,14 +130,42 @@ public static class SyncProtocol
 
     public static byte[] SealAction(ReadOnlySpan<byte> key, uint sessionId, ulong seq, Action action, byte direction)
     {
-        Span<byte> plain = stackalloc byte[ActionSize];
+        var name = NameBytes(action.Name);
+        var plain = new byte[ActionSize + (name.Length > 0 ? 1 + name.Length : 0)];
         BinaryPrimitives.WriteUInt32LittleEndian(plain, action.RequestId);
-        BinaryPrimitives.WriteUInt64LittleEndian(plain[4..], action.FromChar);
-        BinaryPrimitives.WriteUInt64LittleEndian(plain[12..], action.ToChar);
+        BinaryPrimitives.WriteUInt64LittleEndian(plain.AsSpan(4), action.FromChar);
+        BinaryPrimitives.WriteUInt64LittleEndian(plain.AsSpan(12), action.ToChar);
         plain[20] = action.Kind;
         plain[21] = action.Reason;
-        BinaryPrimitives.WriteSingleLittleEndian(plain[22..], action.Amount);
+        BinaryPrimitives.WriteSingleLittleEndian(plain.AsSpan(22), action.Amount);
+        if (name.Length > 0)
+        {
+            plain[ActionSize] = (byte)name.Length;
+            name.CopyTo(plain.AsSpan(ActionSize + 1));
+        }
         return SealDatagram(key, TypeAction, sessionId, seq, direction, plain);
+    }
+
+    /// <summary>
+    /// UTF-8 bytes of a sender name with control characters removed, cut to <see cref="MaxActionName"/> bytes
+    /// without splitting a character.
+    /// </summary>
+    public static byte[] NameBytes(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return Array.Empty<byte>();
+        var builder = new System.Text.StringBuilder(name.Length);
+        var bytes = 0;
+        foreach (var rune in name.Trim().EnumerateRunes())
+        {
+            if (System.Text.Rune.IsControl(rune))
+                continue;
+            if (bytes + rune.Utf8SequenceLength > MaxActionName)
+                break;
+            bytes += rune.Utf8SequenceLength;
+            builder.Append(rune.ToString());
+        }
+        return System.Text.Encoding.UTF8.GetBytes(builder.ToString().Trim());
     }
 
     public static bool TryOpenAction(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, byte direction, out uint sessionId, out ulong seq, out Action action)
@@ -144,15 +173,30 @@ public static class SyncProtocol
         sessionId = 0;
         seq = 0;
         action = default;
-        if (!TryOpen(key, datagram, TypeAction, direction, out sessionId, out seq, out var plain) || plain.Length != ActionSize)
+        if (!TryOpen(key, datagram, TypeAction, direction, out sessionId, out seq, out var plain) || plain.Length < ActionSize)
             return false;
+        var name = "";
+        if (plain.Length > ActionSize)
+        {
+            int size = plain[ActionSize];
+            if (size == 0 || size > MaxActionName || plain.Length != ActionSize + 1 + size)
+                return false;
+            var raw = plain.AsSpan(ActionSize + 1, size);
+            foreach (var b in raw)
+            {
+                if (b < 0x20 || b == 0x7F)
+                    return false;
+            }
+            name = System.Text.Encoding.UTF8.GetString(raw);
+        }
         action = new Action(
             BinaryPrimitives.ReadUInt32LittleEndian(plain),
             BinaryPrimitives.ReadUInt64LittleEndian(plain.AsSpan(4)),
             BinaryPrimitives.ReadUInt64LittleEndian(plain.AsSpan(12)),
             plain[20],
             plain[21],
-            BinaryPrimitives.ReadSingleLittleEndian(plain.AsSpan(22)));
+            BinaryPrimitives.ReadSingleLittleEndian(plain.AsSpan(22)),
+            name);
         return true;
     }
 

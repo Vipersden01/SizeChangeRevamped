@@ -40,6 +40,12 @@ public class Configuration : IPluginConfiguration
     public int AetherSiphonFade { get; set; } = 0;
     public float AetherSiphonFadeSeconds { get; set; } = 60f;
 
+    public bool OverAspected { get; set; } = false;
+    public float OverAspectedPercent { get; set; } = 2f;
+    public int OverAspectedMaxBuffs { get; set; } = 10;
+    public bool OverAspectedVuln { get; set; } = false;
+    public float OverAspectedVulnPercent { get; set; } = 5f;
+
     public bool Curses { get; set; } = false;
     public int CurseAssignment { get; set; } = 0;
     public int CurseChosen { get; set; } = 0;
@@ -83,7 +89,7 @@ public class Configuration : IPluginConfiguration
         if (CursePulseMax < CursePulseMin) CursePulseMax = CursePulseMin;
         if (AetherSiphonFadeSeconds < 5f) AetherSiphonFadeSeconds = 5f;
         StealMaxPercent = Math.Clamp(StealMaxPercent, 1f, 99f);
-        GiftMaxPercent = Math.Clamp(GiftMaxPercent, 1f, 99f);
+        GiftMaxPercent = Math.Clamp(GiftMaxPercent, 1f, 10000f);
         TheftDefaultPercent = Math.Clamp(TheftDefaultPercent, 1f, 99f);
         if (StealCooldownSeconds < 0f) StealCooldownSeconds = 0f;
         if (GiftCooldownSeconds < 0f) GiftCooldownSeconds = 0f;

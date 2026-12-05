@@ -6,6 +6,12 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.7.2",
+        [
+            "Fixed gift/steal nametag",
+            "Over-aspected added to gimmicks, grow with each buff on you, and optionally shrink from vulnerability stacks.",
+            "Max per gift can pass 100% of your size.",
+        ]),
         new("2.0.7.1",
         [
             "Tribute growth added under Size Theft. A /gift can grow them without taking that size from you.",

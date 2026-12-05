@@ -121,7 +121,7 @@ internal sealed class SizeTheft
         var tribute = !steal && plugin.Configuration.TributeGrowth;
         outgoing.Add(new Outgoing(request, steal, name, targetChar, amount, tribute, now + AnswerMs));
         sendReadyAt = now + (long)(plugin.Configuration.TheftSendCooldownSeconds * 1000f);
-        plugin.Sync.SendAction(request, CharacterId.FromContentId(selfId), targetChar, steal ? SyncProtocol.KindSteal : SyncProtocol.KindGift, SyncProtocol.ReasonNone, amount);
+        plugin.Sync.SendAction(request, CharacterId.FromContentId(selfId), targetChar, steal ? SyncProtocol.KindSteal : SyncProtocol.KindGift, SyncProtocol.ReasonNone, amount, self.Name.TextValue);
     }
 
     public void Accept()
@@ -153,7 +153,7 @@ internal sealed class SizeTheft
             return;
 
         var steal = action.Kind == SyncProtocol.KindSteal;
-        var name = NameFor(action.FromChar);
+        var name = NameFor(action.FromChar, action.Name);
         if (!TheftAllowed)
         {
             Reply(action, SyncProtocol.KindRefused, SyncProtocol.ReasonNotAllowed, 0f);
@@ -314,14 +314,26 @@ internal sealed class SizeTheft
         return name + " wants to gift you " + action.Amount.ToString("0.00") + " size.";
     }
 
-    private string NameFor(ulong charId)
+    private unsafe string NameFor(ulong charId, string claimed)
     {
+        foreach (var player in Plugin.ObjectTable.PlayerObjects)
+        {
+            if (player == null)
+                continue;
+            var contentId = ((Character*)player.Address)->ContentId;
+            if (contentId == 0 || CharacterId.FromContentId(contentId) != charId)
+                continue;
+            var loaded = player.Name.TextValue.Trim();
+            if (loaded.Length > 0)
+                return loaded;
+        }
         if (plugin.Configuration.KnownCharacters.TryGetValue(charId.ToString(), out var known) && !string.IsNullOrWhiteSpace(known))
         {
             var at = known.IndexOf(" @ ", StringComparison.Ordinal);
             return at > 0 ? known[..at] : known.Trim();
         }
-        return "Someone";
+        var sent = System.Text.Encoding.UTF8.GetString(SyncProtocol.NameBytes(claimed));
+        return sent.Length > 0 ? sent : "Someone";
     }
 
     private bool TryPercent(string args, out float percent)

@@ -241,9 +241,9 @@ public sealed class SyncClient : IDisposable
     public void RequestRelease() { lock (gate) releaseRequested = true; }
     public void RequestRetry() { lock (gate) retryRequested = true; }
 
-    public void SendAction(uint requestId, ulong fromChar, ulong toChar, byte kind, byte reason, float amount)
+    public void SendAction(uint requestId, ulong fromChar, ulong toChar, byte kind, byte reason, float amount, string name = "")
     {
-        outgoingActions.Enqueue(new SyncProtocol.Action(requestId, fromChar, toChar, kind, reason, amount));
+        outgoingActions.Enqueue(new SyncProtocol.Action(requestId, fromChar, toChar, kind, reason, amount, name));
         wake.Set();
     }
 

@@ -72,6 +72,7 @@ public sealed class Plugin : IDalamudPlugin
     public SyncClient Sync { get; private set; } = null!;
     internal SizeDirector Director { get; private set; } = null!;
     internal AetherSiphon Siphon { get; private set; } = null!;
+    internal OverAspected OverAspected { get; private set; } = null!;
     internal CurseController Curses { get; private set; } = null!;
     internal MoodleStatus Moodles { get; private set; } = null!;
     internal SizeTheft Theft { get; private set; } = null!;
@@ -99,6 +100,7 @@ public sealed class Plugin : IDalamudPlugin
             Configuration.Save();
         Director = new SizeDirector(this);
         Siphon = new AetherSiphon(this);
+        OverAspected = new OverAspected(this);
         Curses = new CurseController(this);
         Moodles = new MoodleStatus(this);
         Theft = new SizeTheft(this);
@@ -255,6 +257,8 @@ public sealed class Plugin : IDalamudPlugin
     {
         DutyState.DutyStarted -= OnDutyStarted;
         DutyState.DutyCompleted -= OnDutyCompleted;
+        Framework.Update -= OnFrameworkUpdate;
+        OverAspected.Reset();
         Moodles.Clear();
         ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
@@ -477,6 +481,7 @@ public sealed class Plugin : IDalamudPlugin
 
         var delta = framework.UpdateDelta.TotalSeconds;
         Siphon.Tick(delta);
+        OverAspected.Tick(delta);
         Curses.Tick(delta);
         Theft.Tick();
         TheftPrompt.IsOpen = Theft.HasPrompt;

@@ -194,6 +194,8 @@ public class ConfigWindow : Window, IDisposable
         ImGui.PushItemWidth(bar);
         DrawAetherSiphon();
         ImGui.Spacing();
+        DrawOverAspected();
+        ImGui.Spacing();
         DrawCurses();
         ImGui.Spacing();
         DrawSizeTheft();
@@ -289,6 +291,11 @@ public class ConfigWindow : Window, IDisposable
         configuration.AetherSiphonRequireTarget = false;
         configuration.AetherSiphonFade = 0;
         configuration.AetherSiphonFadeSeconds = 60f;
+        configuration.OverAspected = false;
+        configuration.OverAspectedPercent = 2f;
+        configuration.OverAspectedMaxBuffs = 10;
+        configuration.OverAspectedVuln = false;
+        configuration.OverAspectedVulnPercent = 5f;
         configuration.Curses = false;
         configuration.CurseAssignment = 0;
         configuration.CurseChosen = 0;
@@ -398,6 +405,54 @@ public class ConfigWindow : Window, IDisposable
         ImGui.TreePop();
     }
 
+    private void DrawOverAspected()
+    {
+        var enabled = configuration.OverAspected;
+        if (ToggleSection("overAspected", "Over-aspected", null, ref enabled, out var open, "Grow while buffs are on you."))
+        {
+            configuration.OverAspected = enabled;
+            configuration.Save();
+        }
+        if (!open)
+            return;
+
+        ImGui.BeginDisabled(!enabled);
+
+        var percent = configuration.OverAspectedPercent;
+        if (ImGui.DragFloat("Growth per buff (%)", ref percent, 0.1f, 0f, 100f))
+        {
+            configuration.OverAspectedPercent = Math.Max(0f, percent);
+            configuration.Save();
+        }
+
+        var maxBuffs = configuration.OverAspectedMaxBuffs;
+        if (ImGui.DragInt("Most buffs counted", ref maxBuffs, 0.1f, 0, 30))
+        {
+            configuration.OverAspectedMaxBuffs = Math.Clamp(maxBuffs, 0, 30);
+            configuration.Save();
+        }
+
+        var vuln = configuration.OverAspectedVuln;
+        if (ImGui.Checkbox("Shrink from Vulnerability Up", ref vuln))
+        {
+            configuration.OverAspectedVuln = vuln;
+            configuration.Save();
+        }
+
+        if (vuln)
+        {
+            var shrink = configuration.OverAspectedVulnPercent;
+            if (ImGui.DragFloat("Shrink per stack (%)", ref shrink, 0.1f, 0f, 100f))
+            {
+                configuration.OverAspectedVulnPercent = Math.Max(0f, shrink);
+                configuration.Save();
+            }
+        }
+
+        ImGui.EndDisabled();
+        ImGui.TreePop();
+    }
+
     private void DrawSizeTheft()
     {
         var enabled = configuration.TheftEnabled;
@@ -462,9 +517,10 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Indent();
         var cap = maxPercent;
         var capLabel = steal ? "Max per steal %" : "Max per gift %";
-        if (ImGui.DragFloat(capLabel, ref cap, 0.1f, 1f, 99f))
+        var capMax = steal ? 99f : 10000f;
+        if (ImGui.DragFloat(capLabel, ref cap, steal ? 0.1f : 10f, 1f, capMax))
         {
-            cap = Math.Clamp(cap, 1f, 99f);
+            cap = Math.Clamp(cap, 1f, capMax);
             if (steal)
                 configuration.StealMaxPercent = cap;
             else
@@ -473,7 +529,7 @@ public class ConfigWindow : Window, IDisposable
         }
         Tip(steal
             ? "The most one request can shrink you, as a percent of your size."
-            : "The most one request can grow you, as a percent of your size.");
+            : "The most one request can grow you, as a percent of your size. Over 100% lets a bigger character offer you much more at once.");
         var wait = cooldown;
         var waitLabel = steal ? "Steal cooldown (seconds)" : "Gift cooldown (seconds)";
         if (ImGui.DragFloat(waitLabel, ref wait, 0.1f, 0f, 300f))

@@ -84,6 +84,19 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void Action_name_is_cleaned_and_cut_to_the_limit()
+    {
+        var longName = new string('a', SyncProtocol.MaxActionName + 5);
+        var datagram = SyncProtocol.SealAction(Key, 1, 1, new SyncProtocol.Action(1, 2, 3, SyncProtocol.KindSteal, SyncProtocol.ReasonNone, 0.1f, " Bad\nName " + longName), SyncProtocol.DirectionClientToServer);
+        Assert.True(SyncProtocol.TryOpenAction(Key, datagram, SyncProtocol.DirectionClientToServer, out _, out _, out var action));
+        Assert.Equal(SyncProtocol.MaxActionName, System.Text.Encoding.UTF8.GetByteCount(action.Name));
+        Assert.StartsWith("BadName a", action.Name);
+
+        var accented = SyncProtocol.NameBytes(new string('a', SyncProtocol.MaxActionName - 1) + "é");
+        Assert.Equal(SyncProtocol.MaxActionName - 1, accented.Length);
+    }
+
+    [Fact]
     public void Shared_vectors_roundtrip_and_are_written_for_the_server()
     {
         var json = Vectors.Build();
@@ -145,6 +158,7 @@ public static class Vectors
         var tampered = publish.ToArray();
         tampered[^1] ^= 0x01;
         var action = SyncProtocol.SealAction(key, 7, 4, new SyncProtocol.Action(9, charId, CharacterId.Compute(99), SyncProtocol.KindSteal, SyncProtocol.ReasonNone, 0.2f), SyncProtocol.DirectionClientToServer);
+        var actionNamed = SyncProtocol.SealAction(key, 7, 5, new SyncProtocol.Action(10, charId, CharacterId.Compute(99), SyncProtocol.KindGift, SyncProtocol.ReasonNone, 0.3f, "Ana Example"), SyncProtocol.DirectionClientToServer);
 
         var doc = new
         {
@@ -195,6 +209,20 @@ public static class Vectors
                 amount = 0.2f,
                 datagram = Hex.Encode(action),
             },
+            actionNamed = new
+            {
+                key = Hex.Encode(key),
+                sessionId = 7,
+                seq = 5,
+                requestId = 10,
+                fromChar = charId.ToString(),
+                toChar = CharacterId.Compute(99).ToString(),
+                kind = SyncProtocol.KindGift,
+                reason = SyncProtocol.ReasonNone,
+                amount = 0.3f,
+                name = "Ana Example",
+                datagram = Hex.Encode(actionNamed),
+            },
         };
 
         return JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = true }) + "\n";
@@ -226,5 +254,14 @@ public static class Vectors
         Assert.Equal(9u, action.RequestId);
         Assert.Equal(SyncProtocol.KindSteal, action.Kind);
         Assert.Equal(0.2f, action.Amount);
+        Assert.Equal("", action.Name);
+
+        var namedNode = root.GetProperty("actionNamed");
+        var namedBytes = Hex.Decode(namedNode.GetProperty("datagram").GetString()!);
+        Assert.True(SyncProtocol.TryOpenAction(key, namedBytes, SyncProtocol.DirectionClientToServer, out _, out _, out var named));
+        Assert.Equal(10u, named.RequestId);
+        Assert.Equal(SyncProtocol.KindGift, named.Kind);
+        Assert.Equal(0.3f, named.Amount);
+        Assert.Equal("Ana Example", named.Name);
     }
 }
