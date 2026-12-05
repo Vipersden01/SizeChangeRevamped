@@ -63,6 +63,7 @@ public class Configuration : IPluginConfiguration
     public float GiftCooldownSeconds { get; set; } = 30f;
     public float TheftDefaultPercent { get; set; } = 5f;
     public float TheftSendCooldownSeconds { get; set; } = 10f;
+    public bool TributeGrowth { get; set; } = false;
     public string[] CurseTitles { get; set; } = DefaultCurseTitles();
     public string[] CurseDescriptions { get; set; } = DefaultCurseDescriptions();
     public int[] CurseIcons { get; set; } = DefaultCurseIcons();

@@ -108,7 +108,7 @@ internal sealed class SizeTheft
         var amount = basis * percent / 100f;
         if (amount <= MinMove)
         {
-            Notify("There is no size to move.");
+            Notify(steal ? "There is no size to grow." : "There is no size to shrink.");
             return;
         }
 
@@ -118,7 +118,8 @@ internal sealed class SizeTheft
         var request = nextRequest++;
         if (nextRequest == 0)
             nextRequest = 1;
-        outgoing.Add(new Outgoing(request, steal, name, targetChar, amount, now + AnswerMs));
+        var tribute = !steal && plugin.Configuration.TributeGrowth;
+        outgoing.Add(new Outgoing(request, steal, name, targetChar, amount, tribute, now + AnswerMs));
         sendReadyAt = now + (long)(plugin.Configuration.TheftSendCooldownSeconds * 1000f);
         plugin.Sync.SendAction(request, CharacterId.FromContentId(selfId), targetChar, steal ? SyncProtocol.KindSteal : SyncProtocol.KindGift, SyncProtocol.ReasonNone, amount);
     }
@@ -222,16 +223,20 @@ internal sealed class SizeTheft
         var amount = MathF.Min(action.Amount, match.Amount);
         if (!(amount > MinMove))
         {
-            Notify("Nothing moved.");
+            Notify(match.Tribute ? "They didn't grow." : match.Steal ? "You didn't grow." : "You didn't shrink.");
             return;
         }
-        var signed = match.Steal ? amount : -amount;
-        var applied = plugin.Director.ApplyTheft(signed);
-        var shown = MathF.Abs(applied);
-        if (shown <= MinMove)
+        var shown = amount;
+        if (!match.Tribute)
         {
-            Notify("Your size limit stopped the change.");
-            return;
+            var signed = match.Steal ? amount : -amount;
+            var applied = plugin.Director.ApplyTheft(signed);
+            shown = MathF.Abs(applied);
+            if (shown <= MinMove)
+            {
+                Notify("Your size limit stopped the change.");
+                return;
+            }
         }
         Notify(match.Steal
             ? "Stole " + shown.ToString("0.00") + " size from " + name + "."
@@ -341,13 +346,14 @@ internal sealed class SizeTheft
 
     private sealed class Outgoing
     {
-        public Outgoing(uint requestId, bool steal, string name, ulong targetChar, float amount, long expires)
+        public Outgoing(uint requestId, bool steal, string name, ulong targetChar, float amount, bool tribute, long expires)
         {
             RequestId = requestId;
             Steal = steal;
             Name = name;
             TargetChar = targetChar;
             Amount = amount;
+            Tribute = tribute;
             Expires = expires;
         }
 
@@ -356,6 +362,7 @@ internal sealed class SizeTheft
         public string Name { get; }
         public ulong TargetChar { get; }
         public float Amount { get; }
+        public bool Tribute { get; }
         public long Expires { get; }
     }
 

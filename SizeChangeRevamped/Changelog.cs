@@ -6,6 +6,10 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.7.1",
+        [
+            "Tribute growth added under Size Theft. A /gift can grow them without taking that size from you.",
+        ]),
         new("2.0.7.0",
         [
             "Size theft added with /steal and /gift commands, check the gimmicks tab.",

@@ -281,6 +281,7 @@ public class ConfigWindow : Window, IDisposable
         configuration.GiftCooldownSeconds = 30f;
         configuration.TheftDefaultPercent = 5f;
         configuration.TheftSendCooldownSeconds = 10f;
+        configuration.TributeGrowth = false;
         configuration.AetherSiphon = false;
         configuration.AetherSiphonKillPercent = 0.5f;
         configuration.AetherSiphonBossPercent = 5f;
@@ -429,6 +430,13 @@ public class ConfigWindow : Window, IDisposable
             configuration.Save();
         }
         Tip("How long you wait between your own /steal and /gift.");
+        var tribute = configuration.TributeGrowth;
+        if (ImGui.Checkbox("Tribute growth", ref tribute))
+        {
+            configuration.TributeGrowth = tribute;
+            configuration.Save();
+        }
+        Tip("A /gift grows them without taking that size from you.");
         ImGui.EndDisabled();
         ImGui.TreePop();
     }
@@ -463,7 +471,9 @@ public class ConfigWindow : Window, IDisposable
                 configuration.GiftMaxPercent = cap;
             configuration.Save();
         }
-        Tip("The most one request can move you, as a percent of your size.");
+        Tip(steal
+            ? "The most one request can shrink you, as a percent of your size."
+            : "The most one request can grow you, as a percent of your size.");
         var wait = cooldown;
         var waitLabel = steal ? "Steal cooldown (seconds)" : "Gift cooldown (seconds)";
         if (ImGui.DragFloat(waitLabel, ref wait, 0.1f, 0f, 300f))
