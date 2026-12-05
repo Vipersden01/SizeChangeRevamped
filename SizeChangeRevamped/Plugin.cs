@@ -15,9 +15,11 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.DutyState;
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Utility;
+using SizeChange.Gimmicks;
 
 namespace SizeChange;
 
@@ -46,12 +48,15 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Logger { get; private set; } = null!;
     [PluginService] internal static IContextMenu ContextMenu { get; private set; } = null!;
     [PluginService] internal static INotificationManager Notification { get; private set; } = null!;
+    [PluginService] internal static IDutyState DutyState { get; private set; } = null!;
+    [PluginService] internal static IPartyList PartyList { get; private set; } = null!;
 
     private const string CommandName_SizeChange = "/scr";
     private const string CommandName_Scale = "/scale";
     private const string CommandName_Grow = "/grow";
     private const string CommandName_Shrink = "/shrink";
     private const string CommandName_Speed = "/speed";
+    private const string CommandName_Curse = "/curse";
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
     private const float ScaleEpsilon = 0.0001f;
@@ -60,6 +65,10 @@ public sealed class Plugin : IDalamudPlugin
     public Configuration Configuration { get; init; }
     private ConfigWindow ConfigWindow { get; init; }
     public SyncClient Sync { get; private set; } = null!;
+    internal SizeDirector Director { get; private set; } = null!;
+    internal AetherSiphon Siphon { get; private set; } = null!;
+    internal CurseController Curses { get; private set; } = null!;
+    internal MoodleStatus Moodles { get; private set; } = null!;
 
     public readonly WindowSystem WindowSystem = new("Size Change Revamped");
     private Dictionary<ulong, SCCharacterState> ContentIdToCharacterScaleMap = new Dictionary<ulong, SCCharacterState>();
@@ -70,17 +79,28 @@ public sealed class Plugin : IDalamudPlugin
 
     private uint lastTerritoryType = 0;
     private uint lastInstance = 0;
+    private uint dutyTerritory;
+    private bool dutyGimmicks;
     private Random rnd = new Random();
 
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         Configuration.KnownCharacters ??= new Dictionary<string, string>();
+        MigrateGimmicks();
+        if (Configuration.MigrateLooks())
+            Configuration.Save();
+        Director = new SizeDirector(this);
+        Siphon = new AetherSiphon(this);
+        Curses = new CurseController(this);
+        Moodles = new MoodleStatus(this);
         OpenSync();
 
         Framework.Update += OnFrameworkUpdate;
         ClientState.Logout += OnLogout;
         ContextMenu.OnMenuOpened += OnMenuOpened;
+        DutyState.DutyStarted += OnDutyStarted;
+        DutyState.DutyCompleted += OnDutyCompleted;
 
         ConfigWindow = new ConfigWindow(this);
         WindowSystem.AddWindow(ConfigWindow);
@@ -119,6 +139,11 @@ public sealed class Plugin : IDalamudPlugin
             HelpMessage = "changes how quickly size changes happen"
         });
 
+        CommandManager.AddHandler(CommandName_Curse, new CommandInfo(OnCurse)
+        {
+            HelpMessage = "starts or stops a curse so you can try it"
+        });
+
 
         PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
 
@@ -130,9 +155,11 @@ public sealed class Plugin : IDalamudPlugin
 
     private unsafe void OnMenuOpened(IMenuOpenedArgs args)
     {
-        if (!Configuration.Sync || args.MenuType != ContextMenuType.Default)
+        if (!Configuration.Sync || args.MenuType != ContextMenuType.Default || !string.IsNullOrEmpty(args.AddonName))
             return;
         if (args.Target is not MenuTargetDefault target || target.TargetContentId == 0)
+            return;
+        if (target.TargetObject is not IPlayerCharacter)
             return;
         var self = ObjectTable.LocalPlayer;
         if (self != null && ((Character*)self.Address)->ContentId == target.TargetContentId)
@@ -143,7 +170,7 @@ public sealed class Plugin : IDalamudPlugin
         var world = self is IPlayerCharacter pc ? HomeWorldName(pc) : "";
         args.AddMenuItem(new MenuItem
         {
-            Name = "Request sync pair",
+            Name = "Request Sync Pair",
             PrefixChar = 'S',
             OnClicked = _ => Sync.RequestPairWith(contentId, name, world),
         });
@@ -206,6 +233,9 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        DutyState.DutyStarted -= OnDutyStarted;
+        DutyState.DutyCompleted -= OnDutyCompleted;
+        Moodles.Clear();
         ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
         Sync.Dispose();
@@ -221,6 +251,49 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandName_Grow);
         CommandManager.RemoveHandler(CommandName_Shrink);
         CommandManager.RemoveHandler(CommandName_Speed);
+        CommandManager.RemoveHandler(CommandName_Curse);
+    }
+
+    private void MigrateGimmicks()
+    {
+        if (Configuration.Version >= 1)
+            return;
+        Configuration.SizeLimitMin = 0.1f;
+        Configuration.SizeLimitMax = 10f;
+        Configuration.AetherSiphonKillPercent = 0.5f;
+        Configuration.AetherSiphonBossPercent = 5f;
+        Configuration.AetherSiphonFadeSeconds = 60f;
+        Configuration.CurseRate = 5f;
+        Configuration.CurseRateMin = 2f;
+        Configuration.CurseRateMax = 8f;
+        Configuration.CurseIntensity = 5f;
+        Configuration.CurseIntensityMin = 2f;
+        Configuration.CurseIntensityMax = 8f;
+        Configuration.CursePulseMin = 5f;
+        Configuration.CursePulseMax = 20f;
+        Configuration.Version = 1;
+        Configuration.Save();
+    }
+
+    private void OnCurse(string command, string args) => Curses.ToggleManual();
+
+    private void OnDutyStarted(IDutyStateEventArgs args)
+    {
+        dutyTerritory = args.TerritoryType.RowId;
+        dutyGimmicks = true;
+        Siphon.OnDutyStarted();
+        Curses.OnDutyStarted(args);
+    }
+
+    private void OnDutyCompleted(IDutyStateEventArgs args) => FinishDuty();
+
+    private void FinishDuty()
+    {
+        if (!dutyGimmicks)
+            return;
+        dutyGimmicks = false;
+        var restored = Curses.EndDuty();
+        Siphon.OnDutyEnded(restored);
     }
 
     private unsafe void OnCommand(string command, string args)
@@ -324,16 +397,37 @@ public sealed class Plugin : IDalamudPlugin
 
     private float ScaleBasis() => hasChosenScale ? chosenScale : (localScale > ScaleEpsilon ? localScale : 1f);
 
-    private unsafe void SetChosenScale(Character* actor, float scale)
+    internal float CurrentChosenScale() => ScaleBasis();
+
+    internal unsafe ulong LocalContentId()
+    {
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return 0;
+        return ((Character*)player.Address)->ContentId;
+    }
+
+    internal unsafe void ApplyGimmickScale(float scale)
+    {
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return;
+        SetChosenScale((Character*)player.Address, scale, false);
+    }
+
+    private unsafe void SetChosenScale(Character* actor, float scale, bool resetSettle = true)
     {
         hasChosenScale = true;
-        chosenScale = scale;
-        localScale = scale;
+        chosenScale = Director.Clamp(scale);
+        localScale = chosenScale;
         ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
-        charState.BaseScale = scale;
-        charState.Outside = false;
-        charState.AwaitLoad = false;
-        charState.OutsideStableSince = 0;
+        charState.BaseScale = chosenScale;
+        if (resetSettle)
+        {
+            charState.Outside = false;
+            charState.AwaitLoad = false;
+            charState.OutsideStableSince = 0;
+        }
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;
     }
 
@@ -343,6 +437,11 @@ public sealed class Plugin : IDalamudPlugin
         bool disable = (ClientState.IsPvP || !Configuration.Enable|| (Configuration.OnlyActiveInCombat && !Condition[ConditionFlag.InCombat]));
         var player = ObjectTable.LocalPlayer;
         if (player == null) return;
+
+        var delta = framework.UpdateDelta.TotalSeconds;
+        Siphon.Tick(delta);
+        Curses.Tick(delta);
+        Moodles.Tick(Curses.ActiveType, Curses.ActiveDescription, Curses.MoodleStacks, Curses.MoodleHunger);
 
         uint currentTerritoryType = ClientState.TerritoryType;
         uint currentInstance = ClientState.Instance;
@@ -414,6 +513,8 @@ public sealed class Plugin : IDalamudPlugin
                     charState.AwaitLoad = true;
                 }
                 ContentIdToCharacterScaleMap[actorContentId] = charState;
+                if (dutyGimmicks && currentTerritoryType != dutyTerritory && !DutyState.IsDutyStarted)
+                    FinishDuty();
             }
 
             AdjustScale((Character*)actor.Address, Configuration.GrowFromDamage, disable || (!isLocalPlayer && !Configuration.AlterAnyone), isLocalPlayer);
@@ -480,6 +581,13 @@ public sealed class Plugin : IDalamudPlugin
 
         float observed = draw->Scale.Y;
         ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
+        if (isLocalPlayer && ClientState.IsPvP)
+        {
+            var normal = charState.HasWritten ? float.Lerp(charState.LastWritten, 1f, Configuration.Speed) : 1f;
+            WriteScale(actor, draw, ref charState, normal, 1f);
+            ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+            return;
+        }
         if (charState.BaseScale <= ScaleEpsilon)
             charState.BaseScale = 1f;
 
@@ -533,6 +641,8 @@ public sealed class Plugin : IDalamudPlugin
 
         float healthFactor = HealthFactor(actor, growFromDamage, disable);
         float target = charState.BaseScale * healthFactor;
+        if (isLocalPlayer && Configuration.SizeLimitEnabled)
+            target = Director.Clamp(target);
         float scale = charState.HasWritten ? float.Lerp(charState.LastWritten, target, Configuration.Speed) : target;
         WriteScale(actor, draw, ref charState, scale, healthFactor);
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;

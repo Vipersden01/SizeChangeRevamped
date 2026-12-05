@@ -1,8 +1,8 @@
 {
   "Author": "Vipersden01",
   "Name": "Size Change Revamped",
-  "Punchline": "Changes characters sizes based on their Health!",
-  "Description": "This plugin will shrink and grow characters based on how much health they have, affects you and your party \n\n/scr to open the config window.\n\nIt can also sync scales with other players.",
+  "Punchline": "Change character sizes with commands, gimmicks, and sync.",
+  "Description": "Change your size with commands, or let gimmicks do it: your health, nearby kills, or a curse during a duty. Sync lets paired players see each other's size.\n\n/scr to open the config window.",
   "ApplicableVersion": "any",
   "Tags": [
       "funny"

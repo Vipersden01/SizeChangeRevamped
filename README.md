@@ -27,4 +27,4 @@ increases your scale by between 1 and 100 percent
 
 Sync can share your scale with other players who have it turned on, and show their scales on your client. The options are in the config window.
 
-Sync now uses pairs. Copy your pair code from the Sync tab and add the other person's. Once you have both added each other, you see each other's scale changes. You only see changes from people you are paired with. You can also right-click a player and choose Request sync pair. They accept it in their Sync tab.
+Sync now uses pairs. Copy your pair code from the Sync tab and add the other person's. Once you have both added each other, you see each other's scale changes. You only see changes from people you are paired with. You can also right-click a player and choose Request Sync Pair. They accept it in their Sync tab.

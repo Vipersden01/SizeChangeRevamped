@@ -7,7 +7,7 @@ namespace SizeChange;
 [Serializable]
 public class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 0;
+    public int Version { get; set; } = 2;
     
     // if true will shrink or grow any player
     public bool AlterAnyone { get; set; } = false;
@@ -27,12 +27,167 @@ public class Configuration : IPluginConfiguration
     public string LastSeenChangelog { get; set; } = "";
     public Dictionary<string, string> KnownCharacters { get; set; } = new();
     public Dictionary<string, string> PairNotes { get; set; } = new();
-    
+
+    public bool SizeLimitEnabled { get; set; } = false;
+    public float SizeLimitMin { get; set; } = 0.1f;
+    public float SizeLimitMax { get; set; } = 10f;
+
+    public bool AetherSiphon { get; set; } = false;
+    public float AetherSiphonKillPercent { get; set; } = 0.5f;
+    public float AetherSiphonBossPercent { get; set; } = 5f;
+    public bool AetherSiphonDutyOnly { get; set; } = false;
+    public bool AetherSiphonRequireTarget { get; set; } = false;
+    public int AetherSiphonFade { get; set; } = 0;
+    public float AetherSiphonFadeSeconds { get; set; } = 60f;
+
+    public bool Curses { get; set; } = false;
+    public int CurseAssignment { get; set; } = 0;
+    public int CurseChosen { get; set; } = 0;
+    public float CurseRate { get; set; } = 5f;
+    public float CurseRateMin { get; set; } = 2f;
+    public float CurseRateMax { get; set; } = 8f;
+    public float CurseIntensity { get; set; } = 5f;
+    public float CurseIntensityMin { get; set; } = 2f;
+    public float CurseIntensityMax { get; set; } = 8f;
+    public float CursePulseMin { get; set; } = 5f;
+    public float CursePulseMax { get; set; } = 20f;
+    public int CurseEnd { get; set; } = 0;
+    public bool CurseMoodles { get; set; } = false;
+    public string[] CurseTitles { get; set; } = DefaultCurseTitles();
+    public string[] CurseDescriptions { get; set; } = DefaultCurseDescriptions();
+    public int[] CurseIcons { get; set; } = DefaultCurseIcons();
+    public int[] CurseFrames { get; set; } = DefaultCurseFrames();
+
     public void Save()
     {
         if (MinScaleMultiplier > MaxScaleMultiplier){ MinScaleMultiplier = MaxScaleMultiplier; }
         if (MaxScaleMultiplier < MinScaleMultiplier) { MaxScaleMultiplier = MinScaleMultiplier; }
-        
+        if (SizeLimitMin < 0.01f) SizeLimitMin = 0.01f;
+        if (SizeLimitMax < SizeLimitMin) SizeLimitMax = SizeLimitMin;
+        if (CurseRateMin < 0f) CurseRateMin = 0f;
+        if (CurseRateMax < CurseRateMin) CurseRateMax = CurseRateMin;
+        if (CurseIntensityMin < 0f) CurseIntensityMin = 0f;
+        if (CurseIntensityMax < CurseIntensityMin) CurseIntensityMax = CurseIntensityMin;
+        if (CursePulseMin < 1f) CursePulseMin = 1f;
+        if (CursePulseMax < CursePulseMin) CursePulseMax = CursePulseMin;
+        if (AetherSiphonFadeSeconds < 5f) AetherSiphonFadeSeconds = 5f;
+        EnsureCurseLook();
+
         Plugin.PluginInterface.SavePluginConfig(this);
+    }
+
+    public bool MigrateLooks()
+    {
+        EnsureCurseLook();
+        if (Version >= 2)
+            return false;
+        var oldDescriptions = OldCurseDescriptions();
+        var descriptions = DefaultCurseDescriptions();
+        var oldIcons = OldCurseIcons();
+        var icons = DefaultCurseIcons();
+        for (var i = 0; i < descriptions.Length; i++)
+        {
+            if (string.Equals(CurseDescriptions[i], oldDescriptions[i], StringComparison.Ordinal))
+                CurseDescriptions[i] = descriptions[i];
+            if (CurseIcons[i] == oldIcons[i])
+                CurseIcons[i] = icons[i];
+        }
+        Version = 2;
+        return true;
+    }
+
+    public string CurseTitle(int index)
+    {
+        EnsureCurseLook();
+        return CurseTitles[index] ?? "";
+    }
+
+    public string CurseDescription(int index)
+    {
+        EnsureCurseLook();
+        return CurseDescriptions[index] ?? "";
+    }
+
+    public int CurseIcon(int index)
+    {
+        EnsureCurseLook();
+        return CurseIcons[index];
+    }
+
+    public int CurseFrame(int index)
+    {
+        EnsureCurseLook();
+        var frame = CurseFrames[index];
+        return frame < 0 || frame > 2 ? 1 : frame;
+    }
+
+    public void SetCurseTitle(int index, string value)
+    {
+        EnsureCurseLook();
+        CurseTitles[index] = value ?? "";
+    }
+
+    public void SetCurseDescription(int index, string value)
+    {
+        EnsureCurseLook();
+        CurseDescriptions[index] = value ?? "";
+    }
+
+    public void SetCurseIcon(int index, int icon)
+    {
+        EnsureCurseLook();
+        CurseIcons[index] = icon < 0 ? 0 : icon;
+    }
+
+    public void SetCurseFrame(int index, int frame)
+    {
+        EnsureCurseLook();
+        CurseFrames[index] = frame < 0 ? 0 : frame > 2 ? 2 : frame;
+    }
+
+    private void EnsureCurseLook()
+    {
+        CurseTitles = Fit(CurseTitles, DefaultCurseTitles());
+        CurseDescriptions = Fit(CurseDescriptions, DefaultCurseDescriptions());
+        CurseIcons = Fit(CurseIcons, DefaultCurseIcons());
+        CurseFrames = Fit(CurseFrames, DefaultCurseFrames());
+    }
+
+    private static string[] DefaultCurseTitles() => new[]
+    {
+        "Curse of Withering",
+        "Curse of Swelling",
+        "Instability",
+        "Aether Starved",
+    };
+
+    private static string[] DefaultCurseDescriptions() => new[]
+    {
+        "Something saps at your strength. Size is slowly decreasing..",
+        "Aether floods your body! Size is slowly increasing..",
+        "Your very core is mangled. Size is unstable..",
+        "A growing hunger gnaws at your mind and body. Prolonged aether withdrawal spells doom..",
+    };
+
+    private static string[] OldCurseDescriptions() => new[]
+    {
+        "Your body is slowly shrinking.",
+        "Your body is slowly growing.",
+        "Your size lurches without warning.",
+        "Your body starves for aether, and only a kill or a heal feeds it.",
+    };
+
+    private static int[] DefaultCurseIcons() => new[] { 218132, 215746, 215834, 219841 };
+
+    private static int[] OldCurseIcons() => new[] { 215001, 215003, 215004, 215005 };
+
+    private static int[] DefaultCurseFrames() => new[] { 1, 1, 1, 1 };
+
+    private static T[] Fit<T>(T[] current, T[] fallback)
+    {
+        var fit = new T[fallback.Length];
+        for (var i = 0; i < fallback.Length; i++)
+            fit[i] = current != null && i < current.Length ? current[i] : fallback[i];
+        return fit;
     }
 }
