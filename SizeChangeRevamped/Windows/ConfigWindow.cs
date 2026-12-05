@@ -196,6 +196,8 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Spacing();
         DrawCurses();
         ImGui.Spacing();
+        DrawSizeTheft();
+        ImGui.Spacing();
 
         var enable = configuration.Enable;
         var alterAnyone = configuration.AlterAnyone;
@@ -261,7 +263,7 @@ public class ConfigWindow : Window, IDisposable
     private void ResetSettings()
     {
         configuration.AlterAnyone = false;
-        configuration.Speed = 0.02f;
+        configuration.Speed = 0.01f;
         configuration.MinScaleMultiplier = 0.1f;
         configuration.MaxScaleMultiplier = 1f;
         configuration.OnlyActiveInCombat = false;
@@ -270,6 +272,15 @@ public class ConfigWindow : Window, IDisposable
         configuration.SizeLimitEnabled = false;
         configuration.SizeLimitMin = 0.1f;
         configuration.SizeLimitMax = 10f;
+        configuration.TheftEnabled = false;
+        configuration.StealConsent = 1;
+        configuration.StealMaxPercent = 20f;
+        configuration.StealCooldownSeconds = 30f;
+        configuration.GiftConsent = 1;
+        configuration.GiftMaxPercent = 20f;
+        configuration.GiftCooldownSeconds = 30f;
+        configuration.TheftDefaultPercent = 5f;
+        configuration.TheftSendCooldownSeconds = 10f;
         configuration.AetherSiphon = false;
         configuration.AetherSiphonKillPercent = 0.5f;
         configuration.AetherSiphonBossPercent = 5f;
@@ -386,6 +397,89 @@ public class ConfigWindow : Window, IDisposable
         ImGui.TreePop();
     }
 
+    private void DrawSizeTheft()
+    {
+        var enabled = configuration.TheftEnabled;
+        if (ToggleSection("sizeTheft", "Size Theft", null, ref enabled, out var open, "Steal or gift size with a synced pair. /steal and /gift use your current target."))
+        {
+            configuration.TheftEnabled = enabled;
+            configuration.Save();
+        }
+        if (!open)
+            return;
+
+        ImGui.BeginDisabled(!enabled);
+        ImGui.Text("Permissions");
+        DrawTheftPermission("Others stealing from me", configuration.StealConsent, configuration.StealMaxPercent, configuration.StealCooldownSeconds, true);
+        DrawTheftPermission("Others gifting to me", configuration.GiftConsent, configuration.GiftMaxPercent, configuration.GiftCooldownSeconds, false);
+
+        ImGui.Spacing();
+        ImGui.Text("Sending");
+        var defaultPercent = configuration.TheftDefaultPercent;
+        if (ImGui.DragFloat("Default percent", ref defaultPercent, 0.1f, 1f, 99f))
+        {
+            configuration.TheftDefaultPercent = Math.Clamp(defaultPercent, 1f, 99f);
+            configuration.Save();
+        }
+        Tip("Used when /steal or /gift has no number. 1 to 99.");
+        var sendCooldown = configuration.TheftSendCooldownSeconds;
+        if (ImGui.DragFloat("Send cooldown (seconds)", ref sendCooldown, 0.1f, 0f, 300f))
+        {
+            configuration.TheftSendCooldownSeconds = Math.Max(0f, sendCooldown);
+            configuration.Save();
+        }
+        Tip("How long you wait between your own /steal and /gift.");
+        ImGui.EndDisabled();
+        ImGui.TreePop();
+    }
+
+    private void DrawTheftPermission(string label, int consent, float maxPercent, float cooldown, bool steal)
+    {
+        var mode = consent;
+        string[] modes = { "Off", "Ask", "Auto-accept" };
+        if (ImGui.Combo(label, ref mode, modes, modes.Length))
+        {
+            if (steal)
+                configuration.StealConsent = mode;
+            else
+                configuration.GiftConsent = mode;
+            configuration.Save();
+            consent = mode;
+        }
+        Tip(steal
+            ? "Off refuses steals. Ask shows a prompt. Auto-accept applies them."
+            : "Off refuses gifts. Ask shows a prompt. Auto-accept applies them.");
+
+        ImGui.BeginDisabled(consent == 0);
+        ImGui.Indent();
+        var cap = maxPercent;
+        var capLabel = steal ? "Max per steal %" : "Max per gift %";
+        if (ImGui.DragFloat(capLabel, ref cap, 0.1f, 1f, 99f))
+        {
+            cap = Math.Clamp(cap, 1f, 99f);
+            if (steal)
+                configuration.StealMaxPercent = cap;
+            else
+                configuration.GiftMaxPercent = cap;
+            configuration.Save();
+        }
+        Tip("The most one request can move you, as a percent of your size.");
+        var wait = cooldown;
+        var waitLabel = steal ? "Steal cooldown (seconds)" : "Gift cooldown (seconds)";
+        if (ImGui.DragFloat(waitLabel, ref wait, 0.1f, 0f, 300f))
+        {
+            wait = Math.Max(0f, wait);
+            if (steal)
+                configuration.StealCooldownSeconds = wait;
+            else
+                configuration.GiftCooldownSeconds = wait;
+            configuration.Save();
+        }
+        Tip("How long after an accepted request before another is allowed.");
+        ImGui.Unindent();
+        ImGui.EndDisabled();
+    }
+
     private void DrawCurses()
     {
         var enabled = configuration.Curses;
@@ -415,13 +509,14 @@ public class ConfigWindow : Window, IDisposable
         if (assignment == 1)
         {
             var chosen = configuration.CurseChosen;
-            string[] curses = { "Withering", "Swelling", "Unstable", "Aether Starved" };
+            string[] curses = { "Withering", "Swelling", "Unstable", "Aether Starved", "Aether Primed" };
             string[] curseTips =
             {
                 "Shrinks steadily at the rate.",
                 "Grows steadily at the rate.",
                 "Jumps up or down by its intensity, somewhere in the pulse window.",
                 "Hunger builds at the rate. Each stack drains faster, and kills feed that hunger.",
+                "After a 15 second grace you start at 5 stacks. Growth comes in a small burst every few seconds, and more stacks make each burst bigger. Spells that spend MP, and attacks, bleed the stacks down.",
             };
             if (Choice("Curse", ref chosen, curses, curseTips))
             {
@@ -516,7 +611,7 @@ public class ConfigWindow : Window, IDisposable
                     configuration.CurseMoodles = moodles;
                     configuration.Save();
                 }
-                Hint("Moodles must allow other plugins to apply statuses, and its own duty and combat options have to be on. The status goes away when the curse ends.");
+                Hint("In Moodles, set Allow other plugins apply moodles to Allow applying moodles from party members. Its duty and combat options have to be on. The status goes away when the curse ends.");
             }
             else
             {
@@ -889,7 +984,11 @@ public class ConfigWindow : Window, IDisposable
         {
             ImGui.Text(entry.Version);
             foreach (var note in entry.Notes)
-                ImGui.BulletText(note);
+            {
+                ImGui.Bullet();
+                ImGui.SameLine();
+                ImGui.TextWrapped(note);
+            }
             ImGui.Spacing();
         }
     }

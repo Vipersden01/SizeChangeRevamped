@@ -144,6 +144,7 @@ public static class Vectors
 
         var tampered = publish.ToArray();
         tampered[^1] ^= 0x01;
+        var action = SyncProtocol.SealAction(key, 7, 4, new SyncProtocol.Action(9, charId, CharacterId.Compute(99), SyncProtocol.KindSteal, SyncProtocol.ReasonNone, 0.2f), SyncProtocol.DirectionClientToServer);
 
         var doc = new
         {
@@ -181,6 +182,19 @@ public static class Vectors
                 datagrams = chunks.Select(static d => Hex.Encode(d)).ToArray(),
             },
             tamperedPublish = Hex.Encode(tampered),
+            action = new
+            {
+                key = Hex.Encode(key),
+                sessionId = 7,
+                seq = 4,
+                requestId = 9,
+                fromChar = charId.ToString(),
+                toChar = CharacterId.Compute(99).ToString(),
+                kind = SyncProtocol.KindSteal,
+                reason = SyncProtocol.ReasonNone,
+                amount = 0.2f,
+                datagram = Hex.Encode(action),
+            },
         };
 
         return JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = true }) + "\n";
@@ -205,5 +219,12 @@ public static class Vectors
         var deltaBytes = Hex.Decode(delta.GetProperty("datagram").GetString()!);
         Assert.True(SyncProtocol.TryOpenScales(key, deltaBytes, SyncProtocol.TypeDelta, out var cleared));
         Assert.Equal(0f, cleared.Entries[0].Scale);
+
+        var actionNode = root.GetProperty("action");
+        var actionBytes = Hex.Decode(actionNode.GetProperty("datagram").GetString()!);
+        Assert.True(SyncProtocol.TryOpenAction(key, actionBytes, SyncProtocol.DirectionClientToServer, out _, out _, out var action));
+        Assert.Equal(9u, action.RequestId);
+        Assert.Equal(SyncProtocol.KindSteal, action.Kind);
+        Assert.Equal(0.2f, action.Amount);
     }
 }

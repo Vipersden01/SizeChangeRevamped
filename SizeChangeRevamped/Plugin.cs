@@ -50,6 +50,9 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static INotificationManager Notification { get; private set; } = null!;
     [PluginService] internal static IDutyState DutyState { get; private set; } = null!;
     [PluginService] internal static IPartyList PartyList { get; private set; } = null!;
+    [PluginService] internal static ITargetManager TargetManager { get; private set; } = null!;
+    [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
+    [PluginService] internal static IDataManager Data { get; private set; } = null!;
 
     private const string CommandName_SizeChange = "/scr";
     private const string CommandName_Scale = "/scale";
@@ -57,6 +60,8 @@ public sealed class Plugin : IDalamudPlugin
     private const string CommandName_Shrink = "/shrink";
     private const string CommandName_Speed = "/speed";
     private const string CommandName_Curse = "/curse";
+    private const string CommandName_Steal = "/steal";
+    private const string CommandName_Gift = "/gift";
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
     private const float ScaleEpsilon = 0.0001f;
@@ -69,6 +74,8 @@ public sealed class Plugin : IDalamudPlugin
     internal AetherSiphon Siphon { get; private set; } = null!;
     internal CurseController Curses { get; private set; } = null!;
     internal MoodleStatus Moodles { get; private set; } = null!;
+    internal SizeTheft Theft { get; private set; } = null!;
+    private TheftPromptWindow TheftPrompt { get; init; } = null!;
 
     public readonly WindowSystem WindowSystem = new("Size Change Revamped");
     private Dictionary<ulong, SCCharacterState> ContentIdToCharacterScaleMap = new Dictionary<ulong, SCCharacterState>();
@@ -94,6 +101,7 @@ public sealed class Plugin : IDalamudPlugin
         Siphon = new AetherSiphon(this);
         Curses = new CurseController(this);
         Moodles = new MoodleStatus(this);
+        Theft = new SizeTheft(this);
         OpenSync();
 
         Framework.Update += OnFrameworkUpdate;
@@ -103,7 +111,9 @@ public sealed class Plugin : IDalamudPlugin
         DutyState.DutyCompleted += OnDutyCompleted;
 
         ConfigWindow = new ConfigWindow(this);
+        TheftPrompt = new TheftPromptWindow(this);
         WindowSystem.AddWindow(ConfigWindow);
+        WindowSystem.AddWindow(TheftPrompt);
 
         var version = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.0.0.0";
         if (Configuration.LastSeenChangelog != version)
@@ -142,6 +152,16 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.AddHandler(CommandName_Curse, new CommandInfo(OnCurse)
         {
             HelpMessage = "starts or stops a curse so you can try it"
+        });
+
+        CommandManager.AddHandler(CommandName_Steal, new CommandInfo(OnTheft)
+        {
+            HelpMessage = "steals a percent of your target's size. /steal 10"
+        });
+
+        CommandManager.AddHandler(CommandName_Gift, new CommandInfo(OnTheft)
+        {
+            HelpMessage = "gifts a percent of your size to your target. /gift 10"
         });
 
 
@@ -252,7 +272,11 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandName_Shrink);
         CommandManager.RemoveHandler(CommandName_Speed);
         CommandManager.RemoveHandler(CommandName_Curse);
+        CommandManager.RemoveHandler(CommandName_Steal);
+        CommandManager.RemoveHandler(CommandName_Gift);
     }
+
+    private void OnTheft(string command, string args) => Theft.Command(command == CommandName_Steal, args);
 
     private void MigrateGimmicks()
     {
@@ -399,6 +423,19 @@ public sealed class Plugin : IDalamudPlugin
 
     internal float CurrentChosenScale() => ScaleBasis();
 
+    internal bool TrySyncedScale(ulong charId, out float scale)
+    {
+        foreach (var pair in ContentIdToCharacterScaleMap)
+        {
+            if (CharacterId.FromContentId(pair.Key) != charId || !pair.Value.Syncing)
+                continue;
+            scale = pair.Value.BaseScale;
+            return scale > ScaleEpsilon;
+        }
+        scale = 0f;
+        return false;
+    }
+
     internal unsafe ulong LocalContentId()
     {
         var player = ObjectTable.LocalPlayer;
@@ -441,7 +478,9 @@ public sealed class Plugin : IDalamudPlugin
         var delta = framework.UpdateDelta.TotalSeconds;
         Siphon.Tick(delta);
         Curses.Tick(delta);
-        Moodles.Tick(Curses.ActiveType, Curses.ActiveDescription, Curses.MoodleStacks, Curses.MoodleHunger);
+        Theft.Tick();
+        TheftPrompt.IsOpen = Theft.HasPrompt;
+        Moodles.Tick(Curses.ActiveType, Curses.ActiveDescription, Curses.MoodleStacks, Curses.MoodleHunger, Curses.MoodleTitle);
 
         uint currentTerritoryType = ClientState.TerritoryType;
         uint currentInstance = ClientState.Instance;
@@ -517,7 +556,7 @@ public sealed class Plugin : IDalamudPlugin
                     FinishDuty();
             }
 
-            AdjustScale((Character*)actor.Address, Configuration.GrowFromDamage, disable || (!isLocalPlayer && !Configuration.AlterAnyone), isLocalPlayer);
+            AdjustScale((Character*)actor.Address, Configuration.GrowFromDamage, disable || (!isLocalPlayer && !Configuration.AlterAnyone), isLocalPlayer, delta);
             if (isLocalPlayer && actor is IPlayerCharacter pc)
             {
                 float scaleNow = 1f;
@@ -572,7 +611,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     // find the actor's health and shield value and uses that to adjust the model's scale
-    public unsafe void AdjustScale(Character* actor, bool growFromDamage, bool disable, bool isLocalPlayer)
+    public unsafe void AdjustScale(Character* actor, bool growFromDamage, bool disable, bool isLocalPlayer, double delta)
     {
         if (actor == null) return;
 
@@ -600,7 +639,16 @@ public sealed class Plugin : IDalamudPlugin
 
         if (charState.Syncing && !isLocalPlayer)
         {
-            WriteScale(actor, draw, ref charState, charState.BaseScale, 1f);
+            var syncedTarget = charState.BaseScale;
+            float synced;
+            if (!charState.HasWritten || syncedTarget <= ScaleEpsilon || MathF.Abs(syncedTarget - charState.LastWritten) > syncedTarget * 0.25f)
+                synced = syncedTarget;
+            else
+            {
+                var alpha = 1f - MathF.Exp(-(float)delta / 0.08f);
+                synced = float.Lerp(charState.LastWritten, syncedTarget, alpha);
+            }
+            WriteScale(actor, draw, ref charState, synced, 1f);
             ContentIdToCharacterScaleMap[actor->ContentId] = charState;
             return;
         }

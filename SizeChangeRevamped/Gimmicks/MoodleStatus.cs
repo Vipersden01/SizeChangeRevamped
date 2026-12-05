@@ -21,6 +21,7 @@ internal sealed class MoodleStatus
         new("8c1f0a10-6b2e-4a1d-9c3e-71a0c0a10002"),
         new("8c1f0a10-6b2e-4a1d-9c3e-71a0c0a10003"),
         new("8c1f0a10-6b2e-4a1d-9c3e-71a0c0a10004"),
+        new("8c1f0a10-6b2e-4a1d-9c3e-71a0c0a10005"),
     };
 
     private readonly Plugin plugin;
@@ -29,6 +30,8 @@ internal sealed class MoodleStatus
     private Guid applied;
     private int appliedStacks = -1;
     private int lastTriedStacks = -1;
+    private string appliedTitle = "";
+    private string lastTriedTitle = "";
     private long nextApply;
     private bool warned;
 
@@ -37,7 +40,7 @@ internal sealed class MoodleStatus
         this.plugin = plugin;
     }
 
-    public void Tick(CurseType? curse, string description, int stacks, float hunger)
+    public void Tick(CurseType? curse, string description, int stacks, float hunger, string title)
     {
         if (!plugin.Configuration.CurseMoodles || curse == null || !IsLoaded())
         {
@@ -49,20 +52,24 @@ internal sealed class MoodleStatus
             stacks = 1;
         if (stacks > 10)
             stacks = 10;
+        title ??= "";
         var id = Ids[(int)curse.Value];
         var now = Environment.TickCount64;
-        var changed = applied == id && appliedStacks != stacks;
-        if (applied == id && !changed && now < nextApply)
+        var stackChanged = applied == id && appliedStacks != stacks;
+        var titleChanged = applied == id && appliedTitle != title;
+        if (applied == id && !stackChanged && !titleChanged && now < nextApply)
             return;
-        if (applied == Guid.Empty && lastTriedStacks == stacks && now < nextApply)
+        if (applied == Guid.Empty && lastTriedStacks == stacks && lastTriedTitle == title && now < nextApply)
             return;
-        if (applied != Guid.Empty && (applied != id || changed))
+        if (applied != Guid.Empty && (applied != id || stackChanged))
             RemoveApplied();
         lastTriedStacks = stacks;
-        if (Apply(curse.Value, description, stacks, hunger))
+        lastTriedTitle = title;
+        if (Apply(curse.Value, description, stacks, title))
         {
             applied = id;
             appliedStacks = stacks;
+            appliedTitle = title;
         }
         nextApply = now + 5000;
     }
@@ -75,6 +82,8 @@ internal sealed class MoodleStatus
         applied = Guid.Empty;
         appliedStacks = -1;
         lastTriedStacks = -1;
+        appliedTitle = "";
+        lastTriedTitle = "";
         nextApply = 0;
         Remove(id);
     }
@@ -86,6 +95,7 @@ internal sealed class MoodleStatus
         var id = applied;
         applied = Guid.Empty;
         appliedStacks = -1;
+        appliedTitle = "";
         Remove(id);
     }
 
@@ -105,7 +115,7 @@ internal sealed class MoodleStatus
         }
     }
 
-    private bool Apply(CurseType curse, string description, int stacks, float hunger)
+    private bool Apply(CurseType curse, string description, int stacks, string title)
     {
         try
         {
@@ -115,17 +125,11 @@ internal sealed class MoodleStatus
             apply ??= Plugin.PluginInterface.GetIpcSubscriber<MoodlePayload, nint, object>(ApplyName);
             var index = (int)curse;
             var configuration = plugin.Configuration;
-            var title = configuration.CurseTitle(index);
             if (string.IsNullOrWhiteSpace(title))
-                title = CurseController.Name(curse);
-            if (curse == CurseType.AetherStarved)
             {
-                var percent = (int)MathF.Round(hunger);
-                if (percent < 0)
-                    percent = 0;
-                if (percent > 100)
-                    percent = 100;
-                title += " (" + percent + "%)";
+                title = configuration.CurseTitle(index);
+                if (string.IsNullOrWhiteSpace(title))
+                    title = CurseController.Name(curse);
             }
             MoodlePayload payload = (
                 StatusVersion,

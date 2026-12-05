@@ -1,21 +1,21 @@
 [
   {
-    "Author": "Vipersden01",
+    "Author": "Viper",
     "Name": "Size Change Revamped",
     "Description": "Size Change Revamped",
     "InternalName": "SizeChangeRevamped",
-    "AssemblyVersion": "2.0.6.0",
-    "TestingAssemblyVersion": "2.0.6.0",
+    "AssemblyVersion": "2.0.7.0",
+    "TestingAssemblyVersion": "2.0.7.0",
     "TestingDalamudApiLevel": 15,
     "RepoUrl": "https://github.com/Vipersden01/SizeChangeRevamped",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "IsHide": "False",
     "IsTestingExclusive": "False",
-    "DownloadLinkInstall": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.6.0/SizeChangeRevamped.zip",
-    "DownloadLinkTesting": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.6.0/SizeChangeRevamped.zip",
-    "DownloadLinkUpdate": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.6.0/SizeChangeRevamped.zip",
+    "DownloadLinkInstall": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.7.0/SizeChangeRevamped.zip",
+    "DownloadLinkTesting": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.7.0/SizeChangeRevamped.zip",
+    "DownloadLinkUpdate": "https://github.com/Vipersden01/SizeChangeRevamped/releases/download/2.0.7.0/SizeChangeRevamped.zip",
     "IconUrl": "https://raw.githubusercontent.com/Vipersden01/SizeChangeRevamped/master/SizeChangeRevamped/images/icon.png",
-    "LastUpdate": 1796430540
+    "LastUpdate": 1796451934
   }
 ]

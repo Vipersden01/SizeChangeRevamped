@@ -7,6 +7,7 @@ internal sealed class SizeDirector
     private readonly Plugin plugin;
     private float? preDuty;
     private float debtAtDuty;
+    private float theftTotal;
 
     public SizeDirector(Plugin plugin)
     {
@@ -17,17 +18,42 @@ internal sealed class SizeDirector
 
     public float Current => plugin.CurrentChosenScale();
 
-    public void RememberPreDuty() => preDuty = Current;
+    public void RememberPreDuty()
+    {
+        preDuty = Current;
+        theftTotal = 0f;
+    }
 
-    public void ClearPreDuty() => preDuty = null;
+    public void ClearPreDuty()
+    {
+        preDuty = null;
+        theftTotal = 0f;
+    }
 
     public bool RestorePreDuty()
     {
         if (preDuty is not float scale)
             return false;
-        SetScale(scale);
+        SetScale(scale + theftTotal);
         preDuty = null;
+        theftTotal = 0f;
         return true;
+    }
+
+    /// <summary>
+    /// Moves the local size by an absolute amount and returns the amount Limit size actually allowed.
+    /// A positive amount grows. While a pre-duty size is saved, the applied amount is kept so a restore includes it.
+    /// </summary>
+    public float ApplyTheft(float signedAmount)
+    {
+        if (float.IsNaN(signedAmount) || float.IsInfinity(signedAmount))
+            return 0f;
+        var before = Current;
+        SetScale(before + signedAmount);
+        var applied = Current - before;
+        if (preDuty.HasValue)
+            theftTotal += applied;
+        return applied;
     }
 
     public void RememberDebt(float debt) => debtAtDuty = debt;

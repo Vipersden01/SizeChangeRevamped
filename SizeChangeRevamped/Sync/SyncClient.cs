@@ -111,6 +111,9 @@ public sealed class SyncClient : IDisposable
     }
 
     public ConcurrentQueue<SyncPush> Updates { get; } = new();
+    public ConcurrentQueue<SyncProtocol.Action> Actions { get; } = new();
+    private readonly ConcurrentQueue<SyncProtocol.Action> outgoingActions = new();
+    private ulong seenSeq;
 
     public SyncStatus Status { get; private set; } = SyncStatus.Off;
     public string LastError { get; private set; } = "";
@@ -237,6 +240,12 @@ public sealed class SyncClient : IDisposable
     public void RequestVerify() { lock (gate) verifyRequested = true; }
     public void RequestRelease() { lock (gate) releaseRequested = true; }
     public void RequestRetry() { lock (gate) retryRequested = true; }
+
+    public void SendAction(uint requestId, ulong fromChar, ulong toChar, byte kind, byte reason, float amount)
+    {
+        outgoingActions.Enqueue(new SyncProtocol.Action(requestId, fromChar, toChar, kind, reason, amount));
+        wake.Set();
+    }
 
     public void Dispose()
     {
@@ -696,6 +705,8 @@ public sealed class SyncClient : IDisposable
                 sentScale = float.NaN;
             }
             ClearSnapshot();
+            seenSeq = 0;
+            outgoingActions.Clear();
             wake.Set();
             sendThread = new Thread(() => SendLoop(client, sessionSnap)) { IsBackground = true, Name = "SizeChange.Sync.Send" };
             recvThread = new Thread(() => ReceiveLoop(client, key)) { IsBackground = true, Name = "SizeChange.Sync.Recv" };
@@ -737,6 +748,21 @@ public sealed class SyncClient : IDisposable
             {
                 wake.Wait(TimeSpan.FromMilliseconds(KeepaliveMs));
                 wake.Reset();
+                if (!live || !running)
+                    break;
+
+                while (outgoingActions.TryDequeue(out var action))
+                {
+                    var wait = Environment.TickCount64 - Interlocked.Read(ref lastSendMs);
+                    if (wait < MinSendMs)
+                        Thread.Sleep((int)(MinSendMs - wait));
+                    if (!live || !running)
+                        break;
+                    var actionSeq = sessionSnap.NextSeq++;
+                    var actionPacket = SyncProtocol.SealAction(sessionSnap.Key, sessionSnap.Id, actionSeq, action, SyncProtocol.DirectionClientToServer);
+                    client.Send(actionPacket, actionPacket.Length);
+                    Interlocked.Exchange(ref lastSendMs, Environment.TickCount64);
+                }
                 if (!live || !running)
                     break;
 
@@ -796,13 +822,24 @@ public sealed class SyncClient : IDisposable
                 if (SyncProtocol.TryOpenScales(key, packet, SyncProtocol.TypeSnapshot, out var snapshot))
                 {
                     NoteBroadcast();
+                    NoteSeq(snapshot.Seq);
                     AcceptSnapshot(snapshot);
                     continue;
                 }
-                if (!SyncProtocol.TryOpenScales(key, packet, SyncProtocol.TypeDelta, out var delta))
+                if (SyncProtocol.TryOpenScales(key, packet, SyncProtocol.TypeDelta, out var delta))
+                {
+                    NoteBroadcast();
+                    if (delta.Seq <= seenSeq)
+                        continue;
+                    NoteSeq(delta.Seq);
+                    Updates.Enqueue(new SyncPush(SyncPushKind.Delta, delta.Entries));
+                    continue;
+                }
+                if (!SyncProtocol.TryOpenAction(key, packet, SyncProtocol.DirectionServerToClient, out _, out var actionSeq, out var action))
                     continue;
                 NoteBroadcast();
-                Updates.Enqueue(new SyncPush(SyncPushKind.Delta, delta.Entries));
+                NoteSeq(actionSeq);
+                Actions.Enqueue(action);
             }
             catch (ObjectDisposedException)
             {
@@ -1040,6 +1077,12 @@ public sealed class SyncClient : IDisposable
     }
 
     private void NoteBroadcast() => Interlocked.Exchange(ref lastBroadcastUnix, UnixNow());
+
+    private void NoteSeq(ulong seq)
+    {
+        if (seq > seenSeq)
+            seenSeq = seq;
+    }
 
     private static long UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 

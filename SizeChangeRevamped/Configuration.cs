@@ -12,7 +12,7 @@ public class Configuration : IPluginConfiguration
     // if true will shrink or grow any player
     public bool AlterAnyone { get; set; } = false;
     // the speed at which the model scales, higher is faster
-    public float Speed { get; set; } = 0.02f;
+    public float Speed { get; set; } = 0.01f;
     // the minimum size of the model
     public float MinScaleMultiplier { get; set; } = 0.1f;
     public float MaxScaleMultiplier { get; set; } = 1.0f;
@@ -53,6 +53,16 @@ public class Configuration : IPluginConfiguration
     public float CursePulseMax { get; set; } = 20f;
     public int CurseEnd { get; set; } = 0;
     public bool CurseMoodles { get; set; } = false;
+
+    public bool TheftEnabled { get; set; } = false;
+    public int StealConsent { get; set; } = 1;
+    public float StealMaxPercent { get; set; } = 20f;
+    public float StealCooldownSeconds { get; set; } = 30f;
+    public int GiftConsent { get; set; } = 1;
+    public float GiftMaxPercent { get; set; } = 20f;
+    public float GiftCooldownSeconds { get; set; } = 30f;
+    public float TheftDefaultPercent { get; set; } = 5f;
+    public float TheftSendCooldownSeconds { get; set; } = 10f;
     public string[] CurseTitles { get; set; } = DefaultCurseTitles();
     public string[] CurseDescriptions { get; set; } = DefaultCurseDescriptions();
     public int[] CurseIcons { get; set; } = DefaultCurseIcons();
@@ -71,6 +81,14 @@ public class Configuration : IPluginConfiguration
         if (CursePulseMin < 1f) CursePulseMin = 1f;
         if (CursePulseMax < CursePulseMin) CursePulseMax = CursePulseMin;
         if (AetherSiphonFadeSeconds < 5f) AetherSiphonFadeSeconds = 5f;
+        StealMaxPercent = Math.Clamp(StealMaxPercent, 1f, 99f);
+        GiftMaxPercent = Math.Clamp(GiftMaxPercent, 1f, 99f);
+        TheftDefaultPercent = Math.Clamp(TheftDefaultPercent, 1f, 99f);
+        if (StealCooldownSeconds < 0f) StealCooldownSeconds = 0f;
+        if (GiftCooldownSeconds < 0f) GiftCooldownSeconds = 0f;
+        if (TheftSendCooldownSeconds < 0f) TheftSendCooldownSeconds = 0f;
+        if (StealConsent < 0 || StealConsent > 2) StealConsent = 1;
+        if (GiftConsent < 0 || GiftConsent > 2) GiftConsent = 1;
         EnsureCurseLook();
 
         Plugin.PluginInterface.SavePluginConfig(this);
@@ -85,7 +103,8 @@ public class Configuration : IPluginConfiguration
         var descriptions = DefaultCurseDescriptions();
         var oldIcons = OldCurseIcons();
         var icons = DefaultCurseIcons();
-        for (var i = 0; i < descriptions.Length; i++)
+        var count = Math.Min(oldDescriptions.Length, Math.Min(descriptions.Length, oldIcons.Length));
+        for (var i = 0; i < count; i++)
         {
             if (string.Equals(CurseDescriptions[i], oldDescriptions[i], StringComparison.Ordinal))
                 CurseDescriptions[i] = descriptions[i];
@@ -149,6 +168,8 @@ public class Configuration : IPluginConfiguration
     {
         CurseTitles = Fit(CurseTitles, DefaultCurseTitles());
         CurseDescriptions = Fit(CurseDescriptions, DefaultCurseDescriptions());
+        if (CurseDescriptions.Length > 4 && IsPreviousPrimedDescription(CurseDescriptions[4]))
+            CurseDescriptions[4] = DefaultCurseDescriptions()[4];
         CurseIcons = Fit(CurseIcons, DefaultCurseIcons());
         CurseFrames = Fit(CurseFrames, DefaultCurseFrames());
     }
@@ -159,6 +180,7 @@ public class Configuration : IPluginConfiguration
         "Curse of Swelling",
         "Instability",
         "Aether Starved",
+        "Aether Primed",
     };
 
     private static string[] DefaultCurseDescriptions() => new[]
@@ -167,7 +189,12 @@ public class Configuration : IPluginConfiguration
         "Aether floods your body! Size is slowly increasing..",
         "Your very core is mangled. Size is unstable..",
         "A growing hunger gnaws at your mind and body. Prolonged aether withdrawal spells doom..",
+        "Aether swells inside you, trapped. You must burn it off..or else...",
     };
+
+    private static bool IsPreviousPrimedDescription(string description) =>
+        description == "Aether swells inside you, and your body grows with it. Casting and attacking bleed the pressure off.."
+        || description == "Aether swells inside you, and your body grows in small bursts. Casting and attacking bleed the pressure off..";
 
     private static string[] OldCurseDescriptions() => new[]
     {
@@ -177,11 +204,11 @@ public class Configuration : IPluginConfiguration
         "Your body starves for aether, and only a kill or a heal feeds it.",
     };
 
-    private static int[] DefaultCurseIcons() => new[] { 218132, 215746, 215834, 219841 };
+    private static int[] DefaultCurseIcons() => new[] { 218132, 215746, 215834, 219841, 219841 };
 
     private static int[] OldCurseIcons() => new[] { 215001, 215003, 215004, 215005 };
 
-    private static int[] DefaultCurseFrames() => new[] { 1, 1, 1, 1 };
+    private static int[] DefaultCurseFrames() => new[] { 1, 1, 1, 1, 1 };
 
     private static T[] Fit<T>(T[] current, T[] fallback)
     {

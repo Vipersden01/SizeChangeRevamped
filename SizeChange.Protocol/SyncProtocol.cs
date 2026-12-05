@@ -8,6 +8,16 @@ public static class SyncProtocol
     public const byte TypeUpdate = 1;
     public const byte TypeSnapshot = 2;
     public const byte TypeDelta = 4;
+    public const byte TypeAction = 5;
+    public const byte KindSteal = 1;
+    public const byte KindGift = 2;
+    public const byte KindApplied = 3;
+    public const byte KindDeclined = 4;
+    public const byte KindRefused = 5;
+    public const byte ReasonNone = 0;
+    public const byte ReasonNotAllowed = 1;
+    public const byte ReasonBusy = 2;
+    public const byte ReasonCooldown = 3;
     public const byte FlagHello = 1;
     public const byte DirectionClientToServer = 0;
     public const byte DirectionServerToClient = 1;
@@ -16,11 +26,14 @@ public static class SyncProtocol
     public const int MaxDatagram = 1200;
     public const int EntrySize = 12;
     public const int UpdateSize = 13;
+    public const int ActionSize = 26;
     public const int BroadcastPrefix = 4;
     public const int MaxPlaintext = MaxDatagram - HeaderSize - SyncCrypto.TagSize;
     public const int MaxEntriesPerChunk = (MaxPlaintext - BroadcastPrefix) / EntrySize;
 
     public readonly record struct ScaleEntry(ulong CharId, float Scale);
+
+    public readonly record struct Action(uint RequestId, ulong FromChar, ulong ToChar, byte Kind, byte Reason, float Amount);
 
     public readonly record struct BroadcastChunk(
         uint SessionId,
@@ -111,6 +124,35 @@ public static class SyncProtocol
         }
 
         chunk = new BroadcastChunk(sessionId, seq, index, chunkCount, entries);
+        return true;
+    }
+
+    public static byte[] SealAction(ReadOnlySpan<byte> key, uint sessionId, ulong seq, Action action, byte direction)
+    {
+        Span<byte> plain = stackalloc byte[ActionSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(plain, action.RequestId);
+        BinaryPrimitives.WriteUInt64LittleEndian(plain[4..], action.FromChar);
+        BinaryPrimitives.WriteUInt64LittleEndian(plain[12..], action.ToChar);
+        plain[20] = action.Kind;
+        plain[21] = action.Reason;
+        BinaryPrimitives.WriteSingleLittleEndian(plain[22..], action.Amount);
+        return SealDatagram(key, TypeAction, sessionId, seq, direction, plain);
+    }
+
+    public static bool TryOpenAction(ReadOnlySpan<byte> key, ReadOnlySpan<byte> datagram, byte direction, out uint sessionId, out ulong seq, out Action action)
+    {
+        sessionId = 0;
+        seq = 0;
+        action = default;
+        if (!TryOpen(key, datagram, TypeAction, direction, out sessionId, out seq, out var plain) || plain.Length != ActionSize)
+            return false;
+        action = new Action(
+            BinaryPrimitives.ReadUInt32LittleEndian(plain),
+            BinaryPrimitives.ReadUInt64LittleEndian(plain.AsSpan(4)),
+            BinaryPrimitives.ReadUInt64LittleEndian(plain.AsSpan(12)),
+            plain[20],
+            plain[21],
+            BinaryPrimitives.ReadSingleLittleEndian(plain.AsSpan(22)));
         return true;
     }
 

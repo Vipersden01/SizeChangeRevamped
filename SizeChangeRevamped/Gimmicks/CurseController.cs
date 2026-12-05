@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Dalamud.Game.DutyState;
 using Dalamud.Interface.ImGuiNotification;
 
@@ -11,12 +12,14 @@ internal enum CurseType
     Swelling = 1,
     Unstable = 2,
     AetherStarved = 3,
+    AetherPrimed = 4,
 }
 
 internal sealed class CurseController
 {
-    public const int TypeCount = 4;
+    public const int TypeCount = 5;
     private const int MaxStacks = 10;
+    private const long PrimedBurstMs = 6_000;
 
     private readonly Plugin plugin;
     private readonly Random random = new();
@@ -30,6 +33,12 @@ internal sealed class CurseController
     private float baseSize = 1f;
     private long nextPulseAt;
     private uint dutyTerritory;
+    private long graceUntil;
+    private bool primedLive;
+    private float primedHeld;
+    private long primedBurstAt;
+    private int pendingBleeds;
+    private PrimedActions? primedActions;
 
     public CurseController(Plugin plugin)
     {
@@ -44,9 +53,63 @@ internal sealed class CurseController
 
     public bool WantsKills => active && type == CurseType.AetherStarved;
 
-    public int MoodleStacks => active && type == CurseType.AetherStarved ? stacks : 1;
+    public int MoodleStacks
+    {
+        get
+        {
+            if (!active)
+                return 1;
+            if (type == CurseType.AetherPrimed && InGrace)
+                return 1;
+            if (type is CurseType.AetherStarved or CurseType.AetherPrimed)
+                return stacks;
+            return 1;
+        }
+    }
 
-    public float MoodleHunger => active && type == CurseType.AetherStarved ? hunger : 0f;
+    public float MoodleHunger => active && type is CurseType.AetherStarved or CurseType.AetherPrimed ? hunger : 0f;
+
+    public string MoodleTitle
+    {
+        get
+        {
+            if (!active)
+                return "";
+            var title = plugin.Configuration.CurseTitle((int)type);
+            if (string.IsNullOrWhiteSpace(title))
+                title = Name(type);
+            if (type == CurseType.AetherPrimed && InGrace)
+                return title + " (" + GraceSeconds + "s)";
+            if (type is CurseType.AetherStarved or CurseType.AetherPrimed)
+                return title + " (" + HungerPercent + "%)";
+            return title;
+        }
+    }
+
+    private bool InGrace => type == CurseType.AetherPrimed && Environment.TickCount64 < graceUntil;
+
+    private int GraceSeconds
+    {
+        get
+        {
+            var left = graceUntil - Environment.TickCount64;
+            if (left <= 0)
+                return 0;
+            var seconds = (int)((left + 999) / 1000);
+            return seconds < 1 ? 1 : seconds;
+        }
+    }
+
+    private int HungerPercent
+    {
+        get
+        {
+            var percent = (int)MathF.Round(hunger);
+            if (percent < 0)
+                return 0;
+            return percent > 100 ? 100 : percent;
+        }
+    }
 
     public void OnDutyStarted(IDutyStateEventArgs args)
     {
@@ -135,8 +198,13 @@ internal sealed class CurseController
                     SchedulePulse();
                 }
                 break;
+            case CurseType.AetherPrimed:
+                TickPrimed(dt);
+                break;
         }
     }
+
+    public void NotePrimedAction() => Interlocked.Increment(ref pendingBleeds);
 
     public void OnKill(bool boss)
     {
@@ -191,6 +259,70 @@ internal sealed class CurseController
             plugin.Director.Nudge(Math.Max(0.0001f, 1f - (drain / 100f) * dt / 60f), "curse");
     }
 
+    private void TickPrimed(float dt)
+    {
+        var bleeds = Interlocked.Exchange(ref pendingBleeds, 0);
+        if (InGrace)
+            return;
+        if (!primedLive)
+        {
+            primedLive = true;
+            stacks = 5;
+            hunger = 0f;
+            primedHeld = 0f;
+            primedBurstAt = Environment.TickCount64 + PrimedBurstMs;
+        }
+
+        var current = plugin.Director.Current;
+        var perMinute = rate;
+        if (baseSize > 0.0001f && current > baseSize)
+            perMinute *= current / baseSize;
+        if (perMinute > 0f)
+            hunger += perMinute * dt / 60f;
+        while (hunger >= 100f && stacks < MaxStacks)
+        {
+            hunger -= 100f;
+            stacks++;
+        }
+        if (stacks >= MaxStacks && hunger > 100f)
+            hunger = 100f;
+        if (stacks >= 2)
+        {
+            var grow = intensity * stacks * stacks / 10f;
+            if (grow > 0f)
+                primedHeld += (grow / 100f) * dt / 60f;
+        }
+        if (primedBurstAt != 0 && Environment.TickCount64 >= primedBurstAt)
+        {
+            primedBurstAt = Environment.TickCount64 + PrimedBurstMs;
+            if (primedHeld > 0f)
+            {
+                var held = primedHeld;
+                primedHeld = 0f;
+                plugin.Director.Nudge(1f + held, "curse");
+            }
+        }
+        for (var i = 0; i < bleeds; i++)
+            VentPrime();
+    }
+
+    private void VentPrime()
+    {
+        if (intensity <= 0f || !primedLive)
+            return;
+        hunger -= 40f * (intensity / 5f);
+        while (hunger < 0f && stacks > 1)
+        {
+            stacks--;
+            hunger += 100f;
+        }
+        if (stacks <= 1 && hunger < 0f)
+        {
+            hunger = 0f;
+            stacks = 1;
+        }
+    }
+
     private void Begin(CurseType curse, bool duty)
     {
         var configuration = plugin.Configuration;
@@ -212,6 +344,17 @@ internal sealed class CurseController
             intensity = 0f;
         stacks = 1;
         hunger = 0f;
+        graceUntil = 0;
+        primedLive = false;
+        primedHeld = 0f;
+        primedBurstAt = 0;
+        Interlocked.Exchange(ref pendingBleeds, 0);
+        StopPrimedActions();
+        if (curse == CurseType.AetherPrimed)
+        {
+            graceUntil = Environment.TickCount64 + 15_000;
+            primedActions = new PrimedActions(NotePrimedAction);
+        }
         baseSize = plugin.Director.Current;
         if (baseSize < 0.0001f)
             baseSize = 1f;
@@ -227,6 +370,11 @@ internal sealed class CurseController
             return;
         active = false;
         fromDuty = false;
+        graceUntil = 0;
+        primedLive = false;
+        primedHeld = 0f;
+        primedBurstAt = 0;
+        StopPrimedActions();
         if (restore)
             plugin.Director.RestorePreDuty();
         else
@@ -367,6 +515,13 @@ internal sealed class CurseController
         CurseType.Withering => "Withering",
         CurseType.Swelling => "Swelling",
         CurseType.Unstable => "Unstable",
+        CurseType.AetherPrimed => "Aether Primed",
         _ => "Aether Starved",
     };
+
+    private void StopPrimedActions()
+    {
+        primedActions?.Dispose();
+        primedActions = null;
+    }
 }
