@@ -75,6 +75,9 @@ public sealed class Plugin : IDalamudPlugin
     internal OverAspected OverAspected { get; private set; } = null!;
     internal CurseController Curses { get; private set; } = null!;
     internal MoodleStatus Moodles { get; private set; } = null!;
+    internal PenumbraRules PenumbraRules { get; private set; } = null!;
+    internal MacroRunner Macros { get; private set; } = null!;
+    internal SizeChangeMacros SizeMacros { get; private set; } = null!;
     internal SizeTheft Theft { get; private set; } = null!;
     private TheftPromptWindow TheftPrompt { get; init; } = null!;
 
@@ -98,11 +101,16 @@ public sealed class Plugin : IDalamudPlugin
         MigrateGimmicks();
         if (Configuration.MigrateLooks())
             Configuration.Save();
+        if (Configuration.EnsurePenumbra() | Configuration.EnsureSizeMacros())
+            Configuration.Save();
         Director = new SizeDirector(this);
         Siphon = new AetherSiphon(this);
         OverAspected = new OverAspected(this);
         Curses = new CurseController(this);
         Moodles = new MoodleStatus(this);
+        PenumbraRules = new PenumbraRules(this);
+        Macros = new MacroRunner(this);
+        SizeMacros = new SizeChangeMacros(this);
         Theft = new SizeTheft(this);
         OpenSync();
 
@@ -173,7 +181,13 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenMainUi += ToggleConfigUi;
     }
 
-    private void OnLogout(int type, int code) => Sync.NotifyLoggedOut();
+    private void OnLogout(int type, int code)
+    {
+        PenumbraRules.Restore();
+        Macros.Clear();
+        SizeMacros.Reset();
+        Sync.NotifyLoggedOut();
+    }
 
     private unsafe void OnMenuOpened(IMenuOpenedArgs args)
     {
@@ -259,6 +273,9 @@ public sealed class Plugin : IDalamudPlugin
         DutyState.DutyCompleted -= OnDutyCompleted;
         Framework.Update -= OnFrameworkUpdate;
         OverAspected.Reset();
+        PenumbraRules.Restore();
+        Macros.Clear();
+        SizeMacros.Reset();
         Moodles.Clear();
         ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
@@ -291,10 +308,10 @@ public sealed class Plugin : IDalamudPlugin
         Configuration.AetherSiphonKillPercent = 0.5f;
         Configuration.AetherSiphonBossPercent = 5f;
         Configuration.AetherSiphonFadeSeconds = 60f;
-        Configuration.CurseRate = 5f;
+        Configuration.CurseRate = 15f;
         Configuration.CurseRateMin = 2f;
         Configuration.CurseRateMax = 8f;
-        Configuration.CurseIntensity = 5f;
+        Configuration.CurseIntensity = 15f;
         Configuration.CurseIntensityMin = 2f;
         Configuration.CurseIntensityMax = 8f;
         Configuration.CursePulseMin = 5f;
@@ -486,6 +503,9 @@ public sealed class Plugin : IDalamudPlugin
         Theft.Tick();
         TheftPrompt.IsOpen = Theft.HasPrompt;
         Moodles.Tick(Curses.ActiveType, Curses.ActiveDescription, Curses.MoodleStacks, Curses.MoodleHunger, Curses.MoodleTitle);
+        SizeMacros.Tick(delta);
+        PenumbraRules.Tick(delta);
+        Macros.Tick(delta);
 
         uint currentTerritoryType = ClientState.TerritoryType;
         uint currentInstance = ClientState.Instance;

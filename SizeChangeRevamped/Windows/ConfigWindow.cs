@@ -299,16 +299,25 @@ public class ConfigWindow : Window, IDisposable
         configuration.Curses = false;
         configuration.CurseAssignment = 0;
         configuration.CurseChosen = 0;
-        configuration.CurseRate = 5f;
+        configuration.CurseRate = 15f;
         configuration.CurseRateMin = 2f;
         configuration.CurseRateMax = 8f;
-        configuration.CurseIntensity = 5f;
+        configuration.CurseIntensity = 15f;
         configuration.CurseIntensityMin = 2f;
         configuration.CurseIntensityMax = 8f;
         configuration.CursePulseMin = 5f;
         configuration.CursePulseMax = 20f;
+        configuration.CurseStackFill = 20f;
         configuration.CurseEnd = 0;
         configuration.CurseMoodles = false;
+        configuration.PenumbraRulesEnabled = false;
+        plugin.PenumbraRules.Restore();
+        configuration.PenumbraRules = new List<PenumbraRule>();
+        configuration.AutoMacroEnabled = false;
+        configuration.MacroCooldown = 3f;
+        configuration.SizeMacros = new List<SizeMacroTier>();
+        plugin.Macros.Clear();
+        plugin.SizeMacros.Reset();
         configuration.Save();
     }
 
@@ -546,6 +555,520 @@ public class ConfigWindow : Window, IDisposable
         ImGui.EndDisabled();
     }
 
+    private void DrawAutoMacro()
+    {
+        if (configuration.EnsureSizeMacros())
+            configuration.Save();
+        if (!ImGui.CollapsingHeader("Animations / Auto-Macro"))
+            return;
+
+        var enabled = configuration.AutoMacroEnabled;
+        if (ImGui.Checkbox("Run macros on size changes", ref enabled))
+        {
+            configuration.AutoMacroEnabled = enabled;
+            configuration.Save();
+            if (!enabled)
+                plugin.SizeMacros.Reset();
+        }
+        var cooldown = configuration.MacroCooldown;
+        if (ImGui.DragFloat("Cooldown (seconds)", ref cooldown, 0.1f, 0f, 30f))
+        {
+            configuration.MacroCooldown = Math.Clamp(cooldown, 0f, 30f);
+            configuration.Save();
+        }
+        Tip("How long to wait after a macro finishes before another can start.");
+        Hint("Runs the largest matching tier after your size stops, or turns around. The percent is from where that move started.");
+
+        ImGui.Indent();
+        DrawMacroTiers("Growth", SizeMacroDirection.Grow);
+        ImGui.Spacing();
+        DrawMacroTiers("Shrinking", SizeMacroDirection.Shrink);
+        ImGui.Unindent();
+    }
+
+    private void DrawMacroTiers(string title, SizeMacroDirection direction)
+    {
+        ImGui.Text(title);
+        var list = configuration.SizeMacros;
+        var removeAt = -1;
+        var moveFrom = -1;
+        var moveTo = -1;
+        var seen = 0;
+        var lastSeen = -1;
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (list[i] != null && list[i].Direction == direction)
+                lastSeen = i;
+        }
+        for (var i = 0; i < list.Count; i++)
+        {
+            var tier = list[i];
+            if (tier == null || tier.Direction != direction)
+                continue;
+            seen++;
+            tier.Action ??= new MacroAction();
+            ImGui.Separator();
+            var percent = tier.MinPercent;
+            if (ImGui.DragFloat("At least %##mac-pct-" + tier.Id, ref percent, 0.1f, 0f, 0f))
+            {
+                tier.MinPercent = Math.Max(0f, percent);
+                configuration.Save();
+            }
+            Tip("Drag to adjust. Ctrl-click to type a percent.");
+            DrawMacroAction("tier-" + tier.Id, tier.Action);
+
+            var previous = -1;
+            for (var j = i - 1; j >= 0; j--)
+            {
+                if (list[j] != null && list[j].Direction == direction)
+                {
+                    previous = j;
+                    break;
+                }
+            }
+            ImGui.BeginDisabled(previous < 0);
+            if (ImGui.Button("Up##mac-up-" + tier.Id))
+            {
+                moveFrom = i;
+                moveTo = previous;
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.BeginDisabled(i == lastSeen);
+            if (ImGui.Button("Down##mac-down-" + tier.Id))
+            {
+                moveFrom = i;
+                for (var j = i + 1; j < list.Count; j++)
+                {
+                    if (list[j] != null && list[j].Direction == direction)
+                    {
+                        moveTo = j;
+                        break;
+                    }
+                }
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            if (ImGui.Button("Remove##mac-remove-" + tier.Id))
+                removeAt = i;
+        }
+
+        if (moveFrom >= 0 && moveTo >= 0 && moveTo < list.Count)
+        {
+            (list[moveFrom], list[moveTo]) = (list[moveTo], list[moveFrom]);
+            configuration.Save();
+        }
+        else if (removeAt >= 0)
+        {
+            list.RemoveAt(removeAt);
+            configuration.Save();
+        }
+
+        if (seen > 0)
+            ImGui.Separator();
+        if (ImGui.Button(direction == SizeMacroDirection.Grow ? "Add growth" : "Add shrinking"))
+        {
+            list.Add(new SizeMacroTier { Direction = direction });
+            configuration.Save();
+        }
+    }
+
+    private void DrawMacroAction(string id, MacroAction action)
+    {
+        var source = action.Source == 1 ? 1 : 0;
+        string[] sources = { "Commands", "Game macro" };
+        string[] sourceTips =
+        {
+            "Typed command lines. A line has to start with /.",
+            "A macro saved in the game, Individual or Shared.",
+        };
+        if (Choice("Run##mac-src-" + id, ref source, sources, sourceTips))
+        {
+            action.Source = source;
+            configuration.Save();
+        }
+        if (source == 0)
+        {
+            var text = action.Commands ?? "";
+            if (ImGui.InputTextMultiline("##mac-lines-" + id, ref text, 2000, new Vector2(-1f, 68f)))
+            {
+                action.Commands = text;
+                configuration.Save();
+            }
+            Hint("One /command per line, up to 15. End a line with <wait.1> to pause.");
+        }
+        else
+        {
+            var set = action.Set == 1 ? 1 : 0;
+            string[] sets = { "Individual", "Shared" };
+            if (ImGui.Combo("Set##mac-set-" + id, ref set, sets, sets.Length))
+            {
+                action.Set = set;
+                configuration.Save();
+            }
+            var slot = action.Slot;
+            if (ImGui.InputInt("Slot##mac-slot-" + id, ref slot))
+            {
+                action.Slot = Math.Clamp(slot, 0, 99);
+                configuration.Save();
+            }
+            Tip("Slots 0 to 99.");
+        }
+        if (ImGui.Button("Test##mac-test-" + id))
+            plugin.Macros.Test(action);
+        Tip("Runs once. Skipped in cutscenes, PvP, and while a macro is already running.");
+    }
+
+    private void DrawPenumbra()
+    {
+        if (configuration.EnsurePenumbra())
+            configuration.Save();
+
+        if (!ImGui.CollapsingHeader("Penumbra"))
+            return;
+
+        var enabled = configuration.PenumbraRulesEnabled;
+        if (plugin.PenumbraRules.Available)
+        {
+            if (ImGui.Checkbox("Apply size rules", ref enabled))
+            {
+                configuration.PenumbraRulesEnabled = enabled;
+                configuration.Save();
+                if (!enabled)
+                    plugin.PenumbraRules.Restore();
+            }
+            Hint("While your size is in range. Leaving the band puts it back.");
+        }
+        else
+        {
+            Hint(string.IsNullOrEmpty(plugin.PenumbraRules.UnavailableReason)
+                ? "Penumbra is not available. These rules are kept for when it is."
+                : plugin.PenumbraRules.UnavailableReason + " These rules are kept for when it is.");
+        }
+
+        ImGui.Indent();
+        var rules = configuration.PenumbraRules;
+        var size = plugin.Director.Current;
+        var match = plugin.PenumbraRules.MatchIndex(size);
+        var which = match >= 0 && match < rules.Count ? PenumbraTitle(rules[match], match) : "none";
+        Hint("Size now: " + size.ToString("0.00") + ". Matching rule: " + which + ".");
+        Hint("The first matching rule runs. A missing collection or mod is skipped.");
+
+        if (ImGui.Button("Refresh"))
+            plugin.PenumbraRules.Refresh();
+        Tip("Reload collections and mods from Penumbra.");
+
+        var removeAt = -1;
+        var moveFrom = -1;
+        var moveTo = -1;
+        for (var i = 0; i < rules.Count; i++)
+        {
+            var rule = rules[i];
+            if (rule == null)
+                continue;
+            ImGui.Separator();
+            ImGui.Text(PenumbraTitle(rule, i));
+            var min = rule.Min;
+            if (ImGui.DragFloat("Minimum size##pen-min-" + rule.Id, ref min, 0.01f, 0.01f, 0f))
+            {
+                rule.Min = Math.Max(0.01f, min);
+                configuration.Save();
+            }
+            Tip("Drag to adjust. Ctrl-click to type a size.");
+            var noMax = rule.NoMax;
+            if (ImGui.Checkbox("No maximum##pen-nomax-" + rule.Id, ref noMax))
+            {
+                rule.NoMax = noMax;
+                configuration.Save();
+                plugin.PenumbraRules.NotifyEdited();
+            }
+            Tip("This size and up. An earlier rule still wins on overlap, so put this one last.");
+            if (!rule.NoMax)
+            {
+                var max = rule.Max;
+                if (ImGui.DragFloat("Maximum size##pen-max-" + rule.Id, ref max, 0.01f, 0.01f, 0f))
+                {
+                    rule.Max = Math.Max(0.01f, max);
+                    configuration.Save();
+                }
+                Tip("Drag to adjust. Ctrl-click to type a size.");
+            }
+            var kind = (int)rule.Kind;
+            string[] kinds = { "Use collection", "Mod on", "Mod off", "Macro only" };
+            string[] kindTips =
+            {
+                "Switch to this collection.",
+                "Turn this mod on.",
+                "Turn this mod off.",
+                "Only run the macros below.",
+            };
+            if (Choice("Action##pen-kind-" + rule.Id, ref kind, kinds, kindTips))
+            {
+                rule.Kind = (PenumbraRuleKind)Math.Clamp(kind, 0, 3);
+                configuration.Save();
+                plugin.PenumbraRules.NotifyEdited();
+            }
+            if (rule.Kind != PenumbraRuleKind.Macro && DrawCollectionPicker(rule))
+            {
+                configuration.Save();
+                plugin.PenumbraRules.NotifyEdited();
+            }
+            if (rule.Kind is PenumbraRuleKind.ModOn or PenumbraRuleKind.ModOff && DrawModPicker(rule))
+            {
+                configuration.Save();
+                plugin.PenumbraRules.NotifyEdited();
+            }
+            if (rule.Kind is PenumbraRuleKind.ModOn or PenumbraRuleKind.ModOff)
+                DrawAdvanced(rule);
+            rule.OnEnter ??= new MacroAction();
+            rule.OnLeave ??= new MacroAction();
+            ImGui.Text("When entering");
+            DrawMacroAction("pen-enter-" + rule.Id, rule.OnEnter);
+            ImGui.Text("When leaving");
+            DrawMacroAction("pen-leave-" + rule.Id, rule.OnLeave);
+
+            ImGui.BeginDisabled(i == 0);
+            if (ImGui.Button("Up##pen-up-" + rule.Id))
+            {
+                moveFrom = i;
+                moveTo = i - 1;
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.BeginDisabled(i == rules.Count - 1);
+            if (ImGui.Button("Down##pen-down-" + rule.Id))
+            {
+                moveFrom = i;
+                moveTo = i + 1;
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            if (ImGui.Button("Remove##pen-remove-" + rule.Id))
+                removeAt = i;
+        }
+
+        if (moveFrom >= 0 && moveTo >= 0 && moveTo < rules.Count)
+        {
+            (rules[moveFrom], rules[moveTo]) = (rules[moveTo], rules[moveFrom]);
+            configuration.Save();
+            plugin.PenumbraRules.NotifyEdited();
+        }
+        else if (removeAt >= 0)
+        {
+            rules.RemoveAt(removeAt);
+            configuration.Save();
+            plugin.PenumbraRules.NotifyEdited();
+        }
+
+        if (rules.Count > 0)
+            ImGui.Separator();
+        if (ImGui.Button("Add rule"))
+        {
+            rules.Add(new PenumbraRule());
+            configuration.Save();
+            plugin.PenumbraRules.NotifyEdited();
+        }
+        ImGui.Unindent();
+    }
+
+    private string PenumbraTitle(PenumbraRule rule, int index)
+    {
+        var action = rule.Kind switch
+        {
+            PenumbraRuleKind.ModOn => "Mod on",
+            PenumbraRuleKind.ModOff => "Mod off",
+            PenumbraRuleKind.Macro => "Macro only",
+            _ => "Use collection",
+        };
+        var target = rule.Kind switch
+        {
+            PenumbraRuleKind.Collection => plugin.PenumbraRules.CollectionLabel(rule.CollectionId, rule.CollectionName),
+            PenumbraRuleKind.Macro => "",
+            _ => plugin.PenumbraRules.ModLabel(rule.ModDirectory, rule.ModName),
+        };
+        if (target is "Select a collection" or "Select a mod")
+            target = rule.Kind == PenumbraRuleKind.Collection ? "no collection" : "no mod";
+        return target.Length == 0
+            ? (index + 1) + ". " + action
+            : (index + 1) + ". " + action + " " + target;
+    }
+
+    private bool DrawCollectionPicker(PenumbraRule rule)
+    {
+        var preview = plugin.PenumbraRules.CollectionLabel(rule.CollectionId, rule.CollectionName);
+        if (!ImGui.BeginCombo("Collection##pen-col-" + rule.Id, preview))
+            return false;
+        var changed = false;
+        var list = plugin.PenumbraRules.Collections;
+        if (list.Count == 0)
+            ImGui.TextDisabled("None yet. Press Refresh.");
+        foreach (var entry in list)
+        {
+            var id = entry.Id.ToString();
+            if (!ImGui.Selectable(entry.Name + "##" + id, string.Equals(id, rule.CollectionId, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            rule.CollectionId = id;
+            rule.CollectionName = entry.Name;
+            changed = true;
+        }
+        ImGui.EndCombo();
+        return changed;
+    }
+
+    private void DrawAdvanced(PenumbraRule rule)
+    {
+        rule.Options ??= new List<PenumbraOptionPick>();
+        var advanced = rule.Advanced;
+        if (ImGui.Checkbox("Advanced logic##pen-adv-" + rule.Id, ref advanced))
+        {
+            rule.Advanced = advanced;
+            configuration.Save();
+            plugin.PenumbraRules.NotifyEdited();
+        }
+        Tip("Sets these options while the rule matches, then puts the old ones back.");
+        if (!rule.Advanced || string.IsNullOrEmpty(rule.ModDirectory))
+            return;
+        var groups = plugin.PenumbraRules.GroupsFor(rule.ModDirectory);
+        if (groups.Count == 0)
+        {
+            Hint("No options listed. Press Refresh.");
+            return;
+        }
+        ImGui.Indent();
+        for (var g = 0; g < groups.Count; g++)
+            DrawOptionGroup(rule, groups[g], g);
+        ImGui.Unindent();
+    }
+
+    private void DrawOptionGroup(PenumbraRule rule, PenumbraModGroup group, int groupIndex)
+    {
+        ImGui.PushID(rule.Id);
+        ImGui.PushID(groupIndex);
+        var pick = FindPick(rule, group.Name);
+        if (group.Kind == Penumbra.Api.Enums.GroupType.Single)
+        {
+            var current = 0;
+            if (pick?.Options != null)
+            {
+                for (var i = 0; i < group.Options.Length; i++)
+                {
+                    if (pick.Options.Contains(group.Options[i]))
+                    {
+                        current = i + 1;
+                        break;
+                    }
+                }
+            }
+            var items = new string[group.Options.Length + 1];
+            items[0] = "Leave unchanged";
+            for (var i = 0; i < group.Options.Length; i++)
+                items[i + 1] = group.Options[i];
+            ImGui.Text(group.Name);
+            if (ImGui.Combo("##pick", ref current, items, items.Length))
+            {
+                if (current <= 0)
+                    RemovePick(rule, group.Name);
+                else
+                    SetPick(rule, group.Name, new List<string> { group.Options[current - 1] });
+                configuration.Save();
+                plugin.PenumbraRules.NotifyEdited();
+            }
+            ImGui.PopID();
+            ImGui.PopID();
+            return;
+        }
+
+        ImGui.Text(group.Name);
+        var selected = new HashSet<string>(pick?.Options ?? new List<string>());
+        var changed = false;
+        for (var o = 0; o < group.Options.Length; o++)
+        {
+            var option = group.Options[o];
+            var on = selected.Contains(option);
+            ImGui.PushID(o);
+            var toggled = ImGui.Checkbox("##opt", ref on);
+            ImGui.SameLine();
+            ImGui.Text(option);
+            ImGui.PopID();
+            if (!toggled)
+                continue;
+            if (on)
+                selected.Add(option);
+            else
+                selected.Remove(option);
+            changed = true;
+        }
+        if (changed)
+        {
+            if (selected.Count == 0)
+                RemovePick(rule, group.Name);
+            else
+            {
+                var names = new List<string>();
+                foreach (var option in group.Options)
+                {
+                    if (selected.Contains(option))
+                        names.Add(option);
+                }
+                SetPick(rule, group.Name, names);
+            }
+            configuration.Save();
+            plugin.PenumbraRules.NotifyEdited();
+        }
+        ImGui.PopID();
+        ImGui.PopID();
+    }
+
+    private static PenumbraOptionPick? FindPick(PenumbraRule rule, string group)
+    {
+        if (rule.Options == null)
+            return null;
+        foreach (var pick in rule.Options)
+        {
+            if (pick != null && pick.Group == group)
+                return pick;
+        }
+        return null;
+    }
+
+    private static void SetPick(PenumbraRule rule, string group, List<string> names)
+    {
+        RemovePick(rule, group);
+        rule.Options.Add(new PenumbraOptionPick { Group = group, Options = names });
+    }
+
+    private static void RemovePick(PenumbraRule rule, string group)
+    {
+        if (rule.Options == null)
+            return;
+        for (var i = rule.Options.Count - 1; i >= 0; i--)
+        {
+            if (rule.Options[i] != null && rule.Options[i].Group == group)
+                rule.Options.RemoveAt(i);
+        }
+    }
+
+    private bool DrawModPicker(PenumbraRule rule)
+    {
+        var preview = plugin.PenumbraRules.ModLabel(rule.ModDirectory, rule.ModName);
+        if (!ImGui.BeginCombo("Mod##pen-mod-" + rule.Id, preview))
+            return false;
+        var changed = false;
+        var list = plugin.PenumbraRules.Mods;
+        if (list.Count == 0)
+            ImGui.TextDisabled("None yet. Press Refresh.");
+        foreach (var entry in list)
+        {
+            if (!ImGui.Selectable(entry.Name + "##" + entry.Directory, string.Equals(entry.Directory, rule.ModDirectory, StringComparison.Ordinal)))
+                continue;
+            rule.ModDirectory = entry.Directory;
+            rule.ModName = entry.Name;
+            changed = true;
+        }
+        ImGui.EndCombo();
+        return changed;
+    }
+
     private void DrawCurses()
     {
         var enabled = configuration.Curses;
@@ -581,7 +1104,7 @@ public class ConfigWindow : Window, IDisposable
                 "Shrinks steadily at the rate.",
                 "Grows steadily at the rate.",
                 "Jumps up or down by its intensity, somewhere in the pulse window.",
-                "Hunger builds at the rate. Each stack drains faster, and kills feed that hunger.",
+                "Hunger builds from Stack fill. Each stack drains faster, and kills feed that hunger.",
                 "After a 15 second grace you start at 5 stacks. Growth comes in a small burst every few seconds, and more stacks make each burst bigger. Spells that spend MP, and attacks, bleed the stacks down.",
             };
             if (Choice("Curse", ref chosen, curses, curseTips))
@@ -637,6 +1160,14 @@ public class ConfigWindow : Window, IDisposable
             }
         }
 
+        var fill = configuration.CurseStackFill;
+        if (ImGui.DragFloat("Stack fill (%/min)", ref fill, 0.1f, 0f, 100f))
+        {
+            configuration.CurseStackFill = Math.Clamp(fill, 0f, 100f);
+            configuration.Save();
+        }
+        Tip("How fast Aether Starved and Aether Primed fill a stack, in percent of the bar per minute.");
+
         var pulseMin = configuration.CursePulseMin;
         var pulseMax = configuration.CursePulseMax;
         const string pulseFrom = "Pulse from (seconds)";
@@ -689,6 +1220,14 @@ public class ConfigWindow : Window, IDisposable
                 DrawCurseLook(i);
             ImGui.Unindent();
         }
+
+        ImGui.Spacing();
+        var bar = MathF.Max(160f, ImGui.GetContentRegionAvail().X * 0.55f);
+        ImGui.PushItemWidth(bar);
+        DrawPenumbra();
+        ImGui.Spacing();
+        DrawAutoMacro();
+        ImGui.PopItemWidth();
     }
 
     private void DrawCurseLook(int index)
@@ -1038,6 +1577,10 @@ public class ConfigWindow : Window, IDisposable
             ImGui.SameLine();
             if (ImGui.Button("Verify"))
                 plugin.Sync.RequestVerify();
+            ImGui.SameLine();
+            if (ImGui.Button("New code"))
+                plugin.Sync.RequestReclaim();
+            Tip("Codes last 30 minutes.");
         }
 
         if (inUse && ImGui.Button("Try claim again"))

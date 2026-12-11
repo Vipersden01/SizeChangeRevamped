@@ -567,7 +567,19 @@ public sealed class SyncClient : IDisposable
                 if (secretSnap == null || string.IsNullOrEmpty(id))
                     throw new SyncApiException(0, "no_code", "Get a Lodestone code first.");
                 SetStatus(SyncStatus.Verifying);
-                api.VerifyReclaim(secretSnap, id, cancel.Token).GetAwaiter().GetResult();
+                try
+                {
+                    api.VerifyReclaim(secretSnap, id, cancel.Token).GetAwaiter().GetResult();
+                }
+                catch (SyncApiException ex) when (ex.Code == "not_found")
+                {
+                    lock (gate)
+                    {
+                        reclaimId = null;
+                        PendingCode = null;
+                    }
+                    throw;
+                }
                 lock (gate)
                 {
                     claimedChar = 0;

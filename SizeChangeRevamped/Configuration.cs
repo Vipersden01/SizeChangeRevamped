@@ -49,14 +49,15 @@ public class Configuration : IPluginConfiguration
     public bool Curses { get; set; } = false;
     public int CurseAssignment { get; set; } = 0;
     public int CurseChosen { get; set; } = 0;
-    public float CurseRate { get; set; } = 5f;
+    public float CurseRate { get; set; } = 15f;
     public float CurseRateMin { get; set; } = 2f;
     public float CurseRateMax { get; set; } = 8f;
-    public float CurseIntensity { get; set; } = 5f;
+    public float CurseIntensity { get; set; } = 15f;
     public float CurseIntensityMin { get; set; } = 2f;
     public float CurseIntensityMax { get; set; } = 8f;
     public float CursePulseMin { get; set; } = 5f;
     public float CursePulseMax { get; set; } = 20f;
+    public float CurseStackFill { get; set; } = 20f;
     public int CurseEnd { get; set; } = 0;
     public bool CurseMoodles { get; set; } = false;
 
@@ -75,6 +76,13 @@ public class Configuration : IPluginConfiguration
     public int[] CurseIcons { get; set; } = DefaultCurseIcons();
     public int[] CurseFrames { get; set; } = DefaultCurseFrames();
 
+    public bool PenumbraRulesEnabled { get; set; } = false;
+    public List<PenumbraRule> PenumbraRules { get; set; } = new();
+
+    public bool AutoMacroEnabled { get; set; } = false;
+    public float MacroCooldown { get; set; } = 3f;
+    public List<SizeMacroTier> SizeMacros { get; set; } = new();
+
     public void Save()
     {
         if (MinScaleMultiplier > MaxScaleMultiplier){ MinScaleMultiplier = MaxScaleMultiplier; }
@@ -87,6 +95,10 @@ public class Configuration : IPluginConfiguration
         if (CurseIntensityMax < CurseIntensityMin) CurseIntensityMax = CurseIntensityMin;
         if (CursePulseMin < 1f) CursePulseMin = 1f;
         if (CursePulseMax < CursePulseMin) CursePulseMax = CursePulseMin;
+        CurseStackFill = Math.Clamp(CurseStackFill, 0f, 100f);
+        MacroCooldown = Math.Clamp(MacroCooldown, 0f, 30f);
+        EnsurePenumbra();
+        EnsureSizeMacros();
         if (AetherSiphonFadeSeconds < 5f) AetherSiphonFadeSeconds = 5f;
         StealMaxPercent = Math.Clamp(StealMaxPercent, 1f, 99f);
         GiftMaxPercent = Math.Clamp(GiftMaxPercent, 1f, 10000f);
@@ -99,6 +111,142 @@ public class Configuration : IPluginConfiguration
         EnsureCurseLook();
 
         Plugin.PluginInterface.SavePluginConfig(this);
+    }
+
+    public bool EnsurePenumbra()
+    {
+        var changed = false;
+        if (PenumbraRules == null)
+        {
+            PenumbraRules = new List<PenumbraRule>();
+            changed = true;
+        }
+        for (var i = PenumbraRules.Count - 1; i >= 0; i--)
+        {
+            var rule = PenumbraRules[i];
+            if (rule == null)
+            {
+                PenumbraRules.RemoveAt(i);
+                changed = true;
+                continue;
+            }
+            if (string.IsNullOrEmpty(rule.Id))
+            {
+                rule.Id = Guid.NewGuid().ToString("N");
+                changed = true;
+            }
+            rule.CollectionId ??= "";
+            rule.CollectionName ??= "";
+            rule.ModDirectory ??= "";
+            rule.ModName ??= "";
+            if (rule.Options == null)
+            {
+                rule.Options = new List<PenumbraOptionPick>();
+                changed = true;
+            }
+            for (var j = rule.Options.Count - 1; j >= 0; j--)
+            {
+                var pick = rule.Options[j];
+                if (pick == null || string.IsNullOrEmpty(pick.Group))
+                {
+                    rule.Options.RemoveAt(j);
+                    changed = true;
+                    continue;
+                }
+                if (pick.Options == null)
+                {
+                    pick.Options = new List<string>();
+                    changed = true;
+                }
+            }
+            if (!Enum.IsDefined(rule.Kind))
+            {
+                rule.Kind = PenumbraRuleKind.Collection;
+                changed = true;
+            }
+            if (rule.OnEnter == null)
+            {
+                rule.OnEnter = new MacroAction();
+                changed = true;
+            }
+            if (rule.OnLeave == null)
+            {
+                rule.OnLeave = new MacroAction();
+                changed = true;
+            }
+            changed |= CleanAction(rule.OnEnter);
+            changed |= CleanAction(rule.OnLeave);
+        }
+        return changed;
+    }
+
+    public bool EnsureSizeMacros()
+    {
+        var changed = false;
+        if (SizeMacros == null)
+        {
+            SizeMacros = new List<SizeMacroTier>();
+            changed = true;
+        }
+        for (var i = SizeMacros.Count - 1; i >= 0; i--)
+        {
+            var tier = SizeMacros[i];
+            if (tier == null)
+            {
+                SizeMacros.RemoveAt(i);
+                changed = true;
+                continue;
+            }
+            if (string.IsNullOrEmpty(tier.Id))
+            {
+                tier.Id = Guid.NewGuid().ToString("N");
+                changed = true;
+            }
+            if (!Enum.IsDefined(tier.Direction))
+            {
+                tier.Direction = SizeMacroDirection.Grow;
+                changed = true;
+            }
+            if (tier.MinPercent < 0f)
+            {
+                tier.MinPercent = 0f;
+                changed = true;
+            }
+            if (tier.Action == null)
+            {
+                tier.Action = new MacroAction();
+                changed = true;
+            }
+            changed |= CleanAction(tier.Action);
+        }
+        return changed;
+    }
+
+    private static bool CleanAction(MacroAction action)
+    {
+        var changed = false;
+        if (action.Commands == null)
+        {
+            action.Commands = "";
+            changed = true;
+        }
+        if (action.Source != 0 && action.Source != 1)
+        {
+            action.Source = 0;
+            changed = true;
+        }
+        if (action.Set != 0 && action.Set != 1)
+        {
+            action.Set = 0;
+            changed = true;
+        }
+        var slot = Math.Clamp(action.Slot, 0, 99);
+        if (slot != action.Slot)
+        {
+            action.Slot = slot;
+            changed = true;
+        }
+        return changed;
     }
 
     public bool MigrateLooks()
@@ -224,4 +372,57 @@ public class Configuration : IPluginConfiguration
             fit[i] = current != null && i < current.Length ? current[i] : fallback[i];
         return fit;
     }
+}
+
+public enum PenumbraRuleKind
+{
+    Collection = 0,
+    ModOn = 1,
+    ModOff = 2,
+    Macro = 3,
+}
+
+public enum SizeMacroDirection
+{
+    Grow = 0,
+    Shrink = 1,
+}
+
+public sealed class MacroAction
+{
+    public int Source { get; set; }
+    public string Commands { get; set; } = "";
+    public int Set { get; set; }
+    public int Slot { get; set; }
+}
+
+public sealed class SizeMacroTier
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public SizeMacroDirection Direction { get; set; } = SizeMacroDirection.Grow;
+    public float MinPercent { get; set; } = 10f;
+    public MacroAction Action { get; set; } = new();
+}
+
+public sealed class PenumbraRule
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public float Min { get; set; } = 1f;
+    public float Max { get; set; } = 2f;
+    public bool NoMax { get; set; } = false;
+    public PenumbraRuleKind Kind { get; set; } = PenumbraRuleKind.Collection;
+    public string CollectionId { get; set; } = "";
+    public string CollectionName { get; set; } = "";
+    public string ModDirectory { get; set; } = "";
+    public string ModName { get; set; } = "";
+    public bool Advanced { get; set; } = false;
+    public List<PenumbraOptionPick> Options { get; set; } = new();
+    public MacroAction OnEnter { get; set; } = new();
+    public MacroAction OnLeave { get; set; } = new();
+}
+
+public sealed class PenumbraOptionPick
+{
+    public string Group { get; set; } = "";
+    public List<string> Options { get; set; } = new();
 }

@@ -6,6 +6,15 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.8.0",
+        [
+            "Some default config numbers have been swapped",
+            "Curse balancing to both aether curses (custom is still allowed)",
+            "Several minor bug fixes",
+            "Fix for Lodestone characters not being picked up",
+            "(New) Penumbra auto-swapping of mods and mod options based off size thresholds",
+            "(New) Auto-Macro / Animations that can be attached to execute when growth / shrinking is playing, with differing thresholds.",
+        ]),
         new("2.0.7.2",
         [
             "Fixed gift/steal nametag",

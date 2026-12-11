@@ -243,6 +243,7 @@ public sealed class SyncApi : IDisposable
         var message = code switch
         {
             "in_use" => "This character is already in use.",
+            "not_found" => "That code expired. Get a new code.",
             "code_not_found" => "The code was not on that character's Lodestone profile.",
             "lodestone_not_found" => "Could not find that character on Lodestone. Check the name and home world.",
             "lodestone_mismatch" => "This character is already verified to a different Lodestone profile.",

@@ -20,6 +20,8 @@ internal sealed class CurseController
     public const int TypeCount = 5;
     private const int MaxStacks = 10;
     private const long PrimedBurstMs = 6_000;
+    private const float PrimedRecoverMultiplier = 3f;
+    private const float PrimedBurnBase = 10f;
 
     private readonly Plugin plugin;
     private readonly Random random = new();
@@ -237,9 +239,7 @@ internal sealed class CurseController
     private void TickStarved(float dt)
     {
         var current = plugin.Director.Current;
-        var perMinute = rate;
-        if (baseSize > 0.0001f && current > baseSize)
-            perMinute *= current / baseSize;
+        var perMinute = FillPerMinute(current, false);
         if (perMinute > 0f)
             hunger += perMinute * dt / 60f;
         var before = stacks;
@@ -274,9 +274,7 @@ internal sealed class CurseController
         }
 
         var current = plugin.Director.Current;
-        var perMinute = rate;
-        if (baseSize > 0.0001f && current > baseSize)
-            perMinute *= current / baseSize;
+        var perMinute = FillPerMinute(current, stacks == 1);
         if (perMinute > 0f)
             hunger += perMinute * dt / 60f;
         while (hunger >= 100f && stacks < MaxStacks)
@@ -306,11 +304,28 @@ internal sealed class CurseController
             VentPrime();
     }
 
+    private float FillPerMinute(float current, bool recover)
+    {
+        var perMinute = plugin.Configuration.CurseStackFill;
+        if (perMinute < 0f)
+            perMinute = 0f;
+        if (recover)
+            perMinute *= PrimedRecoverMultiplier;
+        if (baseSize > 0.0001f && current > baseSize)
+            perMinute *= current / baseSize;
+        return perMinute;
+    }
+
     private void VentPrime()
     {
-        if (intensity <= 0f || !primedLive)
+        if (!primedLive)
             return;
-        hunger -= 40f * (intensity / 5f);
+        var ratio = intensity > 0f ? intensity / 5f : 0f;
+        var burn = Math.Max(PrimedBurnBase, PrimedBurnBase * MathF.Sqrt(ratio));
+        var current = plugin.Director.Current;
+        if (baseSize > 0.0001f && current > baseSize)
+            burn *= current / baseSize;
+        hunger -= burn;
         while (hunger < 0f && stacks > 1)
         {
             stacks--;
