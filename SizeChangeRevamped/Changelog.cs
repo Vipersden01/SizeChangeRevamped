@@ -6,6 +6,14 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.9.0",
+        [
+            "(New) Duty Completion Reward, grow or shrink by a set % when you clear a duty",
+            "(New) Quest / XP, grow or shrink as you earn XP, and optionally on quest completion",
+            "(New) Camera options on the Customization tab, zoom follows your size with an optional height offset",
+            "Option to turn off the game's size-based animation speed, or switch it at a set size",
+            "Aether Primed vents by GCD time, and both aether curses fill faster with more enemies",
+        ]),
         new("2.0.8.0",
         [
             "Some default config numbers have been swapped",

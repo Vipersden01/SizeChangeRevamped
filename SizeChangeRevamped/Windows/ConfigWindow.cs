@@ -99,6 +99,46 @@ public class ConfigWindow : Window, IDisposable
             configuration.Save();
         }
 
+        var animationSpeed = configuration.ScaleAnimationSpeed;
+        if (ImGui.Checkbox("Scale animation speed", ref animationSpeed))
+        {
+            configuration.ScaleAnimationSpeed = animationSpeed;
+            configuration.Save();
+        }
+        Tip("Bigger characters animate slower, like the game does. Turn off if another mod already handles this.");
+
+        var pastScale = configuration.AnimationSpeedPastScale;
+        const float pastDrag = 72f;
+        const float pastCombo = 92f;
+        ImGui.SameLine(0f, 18f);
+        if (ImGui.Checkbox("##animPastOn", ref pastScale))
+        {
+            configuration.AnimationSpeedPastScale = pastScale;
+            configuration.Save();
+        }
+        Tip("At this size and above, animation speed scaling is forced off or on. The size is the same one a Penumbra rule uses.");
+        ImGui.BeginDisabled(!pastScale);
+        ImGui.SameLine();
+        ImGui.Text("At");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(pastDrag);
+        var past = configuration.AnimationSpeedPast;
+        if (ImGui.DragFloat("##animPast", ref past, 0.01f, 0.01f, 100f, "%.2f"))
+        {
+            configuration.AnimationSpeedPast = Math.Clamp(past, 0.01f, 100f);
+            configuration.Save();
+        }
+        Tip("At this size and above, animation speed scaling is forced off or on. The size is the same one a Penumbra rule uses.");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(pastCombo);
+        var pastMode = configuration.AnimationSpeedPastEnable ? 1 : 0;
+        if (ImGui.Combo("##animPastMode", ref pastMode, AnimSpeedModes, AnimSpeedModes.Length))
+        {
+            configuration.AnimationSpeedPastEnable = pastMode == 1;
+            configuration.Save();
+        }
+        ImGui.EndDisabled();
+
         if (ImGui.Checkbox("Sync", ref sync))
         {
             configuration.Sync = sync;
@@ -109,6 +149,10 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Spacing();
         DrawSizeLimits();
         ImGui.Spacing();
+#if DEBUG
+        DrawDiagnostics();
+        ImGui.Spacing();
+#endif
 
         if (ImGui.Button("Defaults"))
         {
@@ -196,6 +240,10 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Spacing();
         DrawOverAspected();
         ImGui.Spacing();
+        DrawDutyReward();
+        ImGui.Spacing();
+        DrawQuestXp();
+        ImGui.Spacing();
         DrawCurses();
         ImGui.Spacing();
         DrawSizeTheft();
@@ -266,6 +314,10 @@ public class ConfigWindow : Window, IDisposable
     {
         configuration.AlterAnyone = false;
         configuration.Speed = 0.01f;
+        configuration.ScaleAnimationSpeed = true;
+        configuration.AnimationSpeedPastScale = false;
+        configuration.AnimationSpeedPast = 2f;
+        configuration.AnimationSpeedPastEnable = false;
         configuration.MinScaleMultiplier = 0.1f;
         configuration.MaxScaleMultiplier = 1f;
         configuration.OnlyActiveInCombat = false;
@@ -296,6 +348,18 @@ public class ConfigWindow : Window, IDisposable
         configuration.OverAspectedMaxBuffs = 10;
         configuration.OverAspectedVuln = false;
         configuration.OverAspectedVulnPercent = 5f;
+        configuration.DutyReward = false;
+        configuration.DutyRewardShrink = false;
+        configuration.DutyRewardPercent = 5f;
+        configuration.QuestXp = false;
+        configuration.QuestXpShrink = false;
+        configuration.XpPercentPerLevel = 10f;
+        configuration.QuestPercentEnabled = true;
+        configuration.QuestPercent = 2f;
+        configuration.CameraFollow = false;
+        configuration.CameraMaxZoomScale = 10f;
+        configuration.CameraHeightOffset = 0f;
+        configuration.CameraScaleHeight = true;
         configuration.Curses = false;
         configuration.CurseAssignment = 0;
         configuration.CurseChosen = 0;
@@ -320,6 +384,30 @@ public class ConfigWindow : Window, IDisposable
         plugin.SizeMacros.Reset();
         configuration.Save();
     }
+
+#if DEBUG
+    private void DrawDiagnostics()
+    {
+        if (!ImGui.CollapsingHeader("Diagnostics"))
+            return;
+        if (!plugin.TryLocalDiagnostics(out var info))
+        {
+            ImGui.TextDisabled("Not logged in.");
+            return;
+        }
+        ImGui.Text($"Chosen {info.Chosen:0.###}   Render base {info.RenderBase:0.###}   Written {info.LastWritten:0.###}");
+        ImGui.Text($"Model scale {info.ModelScale:0.###}   Object scale {info.ObjectScale:0.###}");
+        ImGui.Text($"Height {info.Height:0.###}   Base {info.BaseHeight:0.###}   Written {info.LastHeight:0.###}   Nameplate Y {info.Nameplate:0.###}");
+        ImGui.Text($"Owns object scale {info.OwnsActorScale}   Manages body {info.ManagesBody}   Outside wait {info.Outside}");
+        if (plugin.CameraFollow.TryDiagnostics(out var gameAim, out var targetAim, out var aimShift))
+            ImGui.Text($"Game aim {gameAim:0.###}   Our aim {targetAim:0.###}   Shift {aimShift:0.###}");
+        foreach (var line in plugin.ScaleEvents)
+        {
+            if (!string.IsNullOrEmpty(line))
+                ImGui.TextDisabled(line);
+        }
+    }
+#endif
 
     private void DrawSizeLimits()
     {
@@ -460,6 +548,138 @@ public class ConfigWindow : Window, IDisposable
 
         ImGui.EndDisabled();
         ImGui.TreePop();
+    }
+
+    private static readonly string[] Directions = ["Grow", "Shrink"];
+    private static readonly string[] AnimSpeedModes = ["Disable", "Enable"];
+
+    private bool DrawDirection(string label, bool shrink, out bool picked)
+    {
+        var index = shrink ? 1 : 0;
+        var changed = ImGui.Combo(label, ref index, Directions, Directions.Length);
+        picked = index == 1;
+        return changed;
+    }
+
+    private void DrawDutyReward()
+    {
+        var enabled = configuration.DutyReward;
+        if (ToggleSection("dutyReward", "Duty Completion Reward", null, ref enabled, out var open, "Change size when you clear a duty."))
+        {
+            configuration.DutyReward = enabled;
+            configuration.Save();
+        }
+        if (!open)
+            return;
+
+        ImGui.BeginDisabled(!enabled);
+
+        if (DrawDirection("Direction##dutyReward", configuration.DutyRewardShrink, out var shrink))
+        {
+            configuration.DutyRewardShrink = shrink;
+            configuration.Save();
+        }
+
+        var percent = configuration.DutyRewardPercent;
+        if (ImGui.DragFloat("Per clear (%)", ref percent, 0.1f, 0f, 100f))
+        {
+            configuration.DutyRewardPercent = Math.Clamp(percent, 0f, 100f);
+            configuration.Save();
+        }
+        Tip("Applied after a curse puts your size back.");
+
+        ImGui.EndDisabled();
+        ImGui.TreePop();
+    }
+
+    private void DrawQuestXp()
+    {
+        var enabled = configuration.QuestXp;
+        if (ToggleSection("questXp", "Quest / XP", null, ref enabled, out var open, "Change size as you earn XP or finish quests."))
+        {
+            configuration.QuestXp = enabled;
+            configuration.Save();
+            plugin.QuestXp.Reset();
+        }
+        if (!open)
+            return;
+
+        ImGui.BeginDisabled(!enabled);
+
+        if (DrawDirection("Direction##questXp", configuration.QuestXpShrink, out var shrink))
+        {
+            configuration.QuestXpShrink = shrink;
+            configuration.Save();
+        }
+
+        var perLevel = configuration.XpPercentPerLevel;
+        if (ImGui.DragFloat("Per level of XP (%)", ref perLevel, 0.1f, 0f, 100f))
+        {
+            configuration.XpPercentPerLevel = Math.Clamp(perLevel, 0f, 100f);
+            configuration.Save();
+        }
+        Tip("Half a level of XP gives half of this. Nothing at the level cap.");
+
+        var quests = configuration.QuestPercentEnabled;
+        if (ImGui.Checkbox("Quest completion", ref quests))
+        {
+            configuration.QuestPercentEnabled = quests;
+            configuration.Save();
+        }
+
+        if (quests)
+        {
+            var percent = configuration.QuestPercent;
+            if (ImGui.DragFloat("Per quest (%)", ref percent, 0.1f, 0f, 100f))
+            {
+                configuration.QuestPercent = Math.Clamp(percent, 0f, 100f);
+                configuration.Save();
+            }
+        }
+
+        ImGui.EndDisabled();
+        ImGui.TreePop();
+    }
+
+    private void DrawCamera()
+    {
+        if (!ImGui.CollapsingHeader("Camera"))
+            return;
+
+        var follow = configuration.CameraFollow;
+        if (ImGui.Checkbox("Keep camera framed while scaling", ref follow))
+        {
+            configuration.CameraFollow = follow;
+            configuration.Save();
+        }
+        Tip("Zoom moves with your size, so a bigger you doesn't clip into the camera.");
+
+        ImGui.BeginDisabled(!follow);
+
+        var maxZoom = configuration.CameraMaxZoomScale;
+        if (ImGui.DragFloat("Max zoom scale", ref maxZoom, 0.1f, 1f, 50f))
+        {
+            configuration.CameraMaxZoomScale = Math.Clamp(maxZoom, 1f, 50f);
+            configuration.Save();
+        }
+        Tip("How far past the normal zoom limit the camera can go.");
+
+        var offset = configuration.CameraHeightOffset;
+        if (ImGui.DragFloat("Height offset", ref offset, 0.01f, -5f, 5f))
+        {
+            configuration.CameraHeightOffset = Math.Clamp(offset, -5f, 5f);
+            configuration.Save();
+        }
+        Tip("Raises or lowers the camera, in yalms at normal size.");
+
+        var scaleHeight = configuration.CameraScaleHeight;
+        if (ImGui.Checkbox("Scale offset with size", ref scaleHeight))
+        {
+            configuration.CameraScaleHeight = scaleHeight;
+            configuration.Save();
+        }
+
+        ImGui.EndDisabled();
     }
 
     private void DrawSizeTheft()
@@ -919,25 +1139,30 @@ public class ConfigWindow : Window, IDisposable
     {
         rule.Options ??= new List<PenumbraOptionPick>();
         var advanced = rule.Advanced;
-        if (ImGui.Checkbox("Advanced logic##pen-adv-" + rule.Id, ref advanced))
+        if (ToggleSection("pen-adv-" + rule.Id, "Advanced logic", null, ref advanced, out var open, "Sets these options while the rule matches, then puts the old ones back."))
         {
             rule.Advanced = advanced;
             configuration.Save();
             plugin.PenumbraRules.NotifyEdited();
         }
-        Tip("Sets these options while the rule matches, then puts the old ones back.");
-        if (!rule.Advanced || string.IsNullOrEmpty(rule.ModDirectory))
+        if (!open)
             return;
-        var groups = plugin.PenumbraRules.GroupsFor(rule.ModDirectory);
-        if (groups.Count == 0)
+        if (!rule.Advanced)
+            ImGui.TextDisabled("Turn this on to set options while the rule matches.");
+        else if (string.IsNullOrEmpty(rule.ModDirectory))
+            ImGui.TextDisabled("Pick a mod first.");
+        else
         {
-            Hint("No options listed. Press Refresh.");
-            return;
+            var groups = plugin.PenumbraRules.GroupsFor(rule.ModDirectory);
+            if (groups.Count == 0)
+                Hint("No options listed. Press Refresh.");
+            else
+            {
+                for (var g = 0; g < groups.Count; g++)
+                    DrawOptionGroup(rule, groups[g], g);
+            }
         }
-        ImGui.Indent();
-        for (var g = 0; g < groups.Count; g++)
-            DrawOptionGroup(rule, groups[g], g);
-        ImGui.Unindent();
+        ImGui.TreePop();
     }
 
     private void DrawOptionGroup(PenumbraRule rule, PenumbraModGroup group, int groupIndex)
@@ -1227,6 +1452,8 @@ public class ConfigWindow : Window, IDisposable
         DrawPenumbra();
         ImGui.Spacing();
         DrawAutoMacro();
+        ImGui.Spacing();
+        DrawCamera();
         ImGui.PopItemWidth();
     }
 

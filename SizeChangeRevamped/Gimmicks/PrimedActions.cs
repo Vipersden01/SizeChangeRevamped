@@ -1,8 +1,9 @@
 using System;
+using System.Collections.Generic;
 using Dalamud.Hooking;
+using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
-using Lumina.Excel.Sheets;
 
 namespace SizeChange.Gimmicks;
 
@@ -14,12 +15,17 @@ internal sealed class PrimedActions : IDisposable
     private const byte Damage = 3;
     private const byte BlockedDamage = 5;
     private const byte MpCost = 3;
+    private const byte GcdGroup = 58;
+    private const float GcdMs = 2500f;
+    private const float OgcdWeight = 0.25f;
+    private const float MaxWeight = 3f;
 
-    private readonly System.Action onResolved;
+    private readonly Action<float> onResolved;
+    private readonly Dictionary<uint, ActionInfo> info = new();
     private Hook<PrimedReceive>? hook;
     private uint lastSequence;
 
-    public unsafe PrimedActions(System.Action onResolved)
+    public unsafe PrimedActions(Action<float> onResolved)
     {
         this.onResolved = onResolved;
         try
@@ -70,7 +76,8 @@ internal sealed class PrimedActions : IDisposable
         if (sequence != 0 && sequence == lastSequence)
             return;
 
-        var counts = CostsMp(actionId);
+        var action = Info(actionId);
+        var counts = action.CostsMp;
         var count = header->NumTargets;
         if (!counts && effects != null)
         {
@@ -91,22 +98,46 @@ internal sealed class PrimedActions : IDisposable
         if (!counts)
             return;
         lastSequence = sequence;
-        onResolved();
+        onResolved(Weight(actionId, action.Gcd));
     }
 
-    private static bool CostsMp(uint actionId)
+    private static unsafe float Weight(uint actionId, bool gcd)
     {
+        if (!gcd)
+            return OgcdWeight;
+        var recast = ActionManager.GetAdjustedRecastTime(ActionType.Action, actionId, true);
+        var cast = ActionManager.GetAdjustedCastTime(ActionType.Action, actionId, true, null);
+        var ms = Math.Max(recast, cast);
+        if (ms <= 0)
+            return 1f;
+        return Math.Clamp(ms / GcdMs, OgcdWeight, MaxWeight);
+    }
+
+    private ActionInfo Info(uint actionId)
+    {
+        if (info.TryGetValue(actionId, out var cached))
+            return cached;
+        var found = new ActionInfo();
         try
         {
             var sheet = Plugin.Data.GetExcelSheet<Lumina.Excel.Sheets.Action>();
-            if (sheet == null || !sheet.TryGetRow(actionId, out var row))
-                return false;
-            return row.PrimaryCostType == MpCost && row.PrimaryCostValue > 0;
+            if (sheet.TryGetRow(actionId, out var row))
+            {
+                found.CostsMp = row.PrimaryCostType == MpCost && row.PrimaryCostValue > 0;
+                found.Gcd = row.CooldownGroup == GcdGroup || row.AdditionalCooldownGroup == GcdGroup;
+            }
         }
         catch (Exception ex)
         {
             Plugin.Logger.Debug(ex, "Aether Primed could not read action {ActionId}", actionId);
-            return false;
         }
+        info[actionId] = found;
+        return found;
+    }
+
+    private struct ActionInfo
+    {
+        public bool CostsMp;
+        public bool Gcd;
     }
 }

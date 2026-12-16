@@ -22,6 +22,9 @@ internal sealed class CurseController
     private const long PrimedBurstMs = 6_000;
     private const float PrimedRecoverMultiplier = 3f;
     private const float PrimedBurnBase = 10f;
+    private const float EnemyFillStep = 0.25f;
+    private const float EnemyFillMax = 3f;
+    private const int WeightScale = 1000;
 
     private readonly Plugin plugin;
     private readonly Random random = new();
@@ -40,6 +43,7 @@ internal sealed class CurseController
     private float primedHeld;
     private long primedBurstAt;
     private int pendingBleeds;
+    private int lastEngaged = -1;
     private PrimedActions? primedActions;
 
     public CurseController(Plugin plugin)
@@ -54,6 +58,8 @@ internal sealed class CurseController
     public string ActiveDescription => active ? plugin.Configuration.CurseDescription((int)type) : "";
 
     public bool WantsKills => active && type == CurseType.AetherStarved;
+
+    public bool WantsEnemies => active && type is CurseType.AetherStarved or CurseType.AetherPrimed;
 
     public int MoodleStacks
     {
@@ -206,7 +212,11 @@ internal sealed class CurseController
         }
     }
 
-    public void NotePrimedAction() => Interlocked.Increment(ref pendingBleeds);
+    public void NotePrimedAction(float weight)
+    {
+        if (weight > 0f)
+            Interlocked.Add(ref pendingBleeds, (int)MathF.Round(weight * WeightScale));
+    }
 
     public void OnKill(bool boss)
     {
@@ -300,8 +310,8 @@ internal sealed class CurseController
                 plugin.Director.Nudge(1f + held, "curse");
             }
         }
-        for (var i = 0; i < bleeds; i++)
-            VentPrime();
+        if (bleeds > 0)
+            VentPrime(bleeds / (float)WeightScale);
     }
 
     private float FillPerMinute(float current, bool recover)
@@ -313,18 +323,32 @@ internal sealed class CurseController
             perMinute *= PrimedRecoverMultiplier;
         if (baseSize > 0.0001f && current > baseSize)
             perMinute *= current / baseSize;
-        return perMinute;
+        var engaged = plugin.Siphon.Engaged;
+        if (engaged != lastEngaged)
+        {
+            lastEngaged = engaged;
+            Plugin.Logger.Debug("Curse engaged {Engaged} fill x{Factor}", engaged, EnemyFactor(engaged));
+        }
+        return perMinute * EnemyFactor(engaged);
     }
 
-    private void VentPrime()
+    private static float EnemyFactor(int engaged)
     {
-        if (!primedLive)
+        if (engaged <= 1)
+            return 1f;
+        return Math.Min(EnemyFillMax, 1f + (EnemyFillStep * (engaged - 1)));
+    }
+
+    private void VentPrime(float weight)
+    {
+        if (!primedLive || weight <= 0f)
             return;
         var ratio = intensity > 0f ? intensity / 5f : 0f;
-        var burn = Math.Max(PrimedBurnBase, PrimedBurnBase * MathF.Sqrt(ratio));
+        var burn = Math.Max(PrimedBurnBase, PrimedBurnBase * MathF.Sqrt(ratio)) * weight;
         var current = plugin.Director.Current;
         if (baseSize > 0.0001f && current > baseSize)
             burn *= current / baseSize;
+        Plugin.Logger.Debug("Curse vent weight {Weight} burn {Burn} stack {Stack} bar {Hunger}", weight, burn, stacks, hunger);
         hunger -= burn;
         while (hunger < 0f && stacks > 1)
         {

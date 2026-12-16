@@ -23,6 +23,22 @@ using SizeChange.Gimmicks;
 
 namespace SizeChange;
 
+internal struct ScaleDiagnostics
+{
+    public float Chosen;
+    public float RenderBase;
+    public float LastWritten;
+    public float ModelScale;
+    public float ObjectScale;
+    public float Height;
+    public float BaseHeight;
+    public float LastHeight;
+    public float Nameplate;
+    public bool OwnsActorScale;
+    public bool ManagesBody;
+    public bool Outside;
+}
+
 struct SCCharacterState {
     public float BaseScale;
     public float LastWritten;
@@ -35,6 +51,13 @@ struct SCCharacterState {
     public long OutsideStableSince;
     public float BaseHitbox;
     public float LastHitbox;
+    public bool OwnsActorScale;
+    public nint LastDraw;
+    public bool ManagesBody;
+    public float BaseHeight;
+    public float LastHeight;
+    public float BaseNameplate;
+    public float LastNameplate;
 }
 
 public sealed class Plugin : IDalamudPlugin
@@ -79,6 +102,8 @@ public sealed class Plugin : IDalamudPlugin
     internal MacroRunner Macros { get; private set; } = null!;
     internal SizeChangeMacros SizeMacros { get; private set; } = null!;
     internal SizeTheft Theft { get; private set; } = null!;
+    internal QuestXp QuestXp { get; private set; } = null!;
+    internal CameraFollow CameraFollow { get; private set; } = null!;
     private TheftPromptWindow TheftPrompt { get; init; } = null!;
 
     public readonly WindowSystem WindowSystem = new("Size Change Revamped");
@@ -112,6 +137,8 @@ public sealed class Plugin : IDalamudPlugin
         Macros = new MacroRunner(this);
         SizeMacros = new SizeChangeMacros(this);
         Theft = new SizeTheft(this);
+        QuestXp = new QuestXp(this);
+        CameraFollow = new CameraFollow(this);
         OpenSync();
 
         Framework.Update += OnFrameworkUpdate;
@@ -186,6 +213,8 @@ public sealed class Plugin : IDalamudPlugin
         PenumbraRules.Restore();
         Macros.Clear();
         SizeMacros.Reset();
+        QuestXp.Reset();
+        CameraFollow.Restore();
         Sync.NotifyLoggedOut();
     }
 
@@ -276,6 +305,7 @@ public sealed class Plugin : IDalamudPlugin
         PenumbraRules.Restore();
         Macros.Clear();
         SizeMacros.Reset();
+        CameraFollow.Dispose();
         Moodles.Clear();
         ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
@@ -330,7 +360,22 @@ public sealed class Plugin : IDalamudPlugin
         Curses.OnDutyStarted(args);
     }
 
-    private void OnDutyCompleted(IDutyStateEventArgs args) => FinishDuty();
+    private void OnDutyCompleted(IDutyStateEventArgs args)
+    {
+        FinishDuty();
+        ApplyDutyReward();
+    }
+
+    private void ApplyDutyReward()
+    {
+        if (!Configuration.DutyReward || ClientState.IsPvP)
+            return;
+        var percent = Configuration.DutyRewardPercent;
+        if (percent <= 0f)
+            return;
+        var step = 1f + (percent / 100f);
+        Director.Nudge(Configuration.DutyRewardShrink ? 1f / step : step, "duty-reward");
+    }
 
     private void FinishDuty()
     {
@@ -500,6 +545,7 @@ public sealed class Plugin : IDalamudPlugin
         Siphon.Tick(delta);
         OverAspected.Tick(delta);
         Curses.Tick(delta);
+        QuestXp.Tick(delta);
         Theft.Tick();
         TheftPrompt.IsOpen = Theft.HasPrompt;
         Moodles.Tick(Curses.ActiveType, Curses.ActiveDescription, Curses.MoodleStacks, Curses.MoodleHunger, Curses.MoodleTitle);
@@ -593,6 +639,9 @@ public sealed class Plugin : IDalamudPlugin
             }
         }
 
+        var visible = ContentIdToCharacterScaleMap.TryGetValue(localId, out var localState) && localState.HasWritten ? localState.LastWritten : 1f;
+        CameraFollow.Tick(visible);
+
         //So this is real stupid but it should work. The functionality of this plugin requires that it update after anything else that might set the scale
         //This should ensure that without costing too much performance, and as an added bonus I don't actually have to handle any IPC nonsense with Customize+
         //which seems like a complete nightmare.
@@ -648,7 +697,7 @@ public sealed class Plugin : IDalamudPlugin
         if (isLocalPlayer && ClientState.IsPvP)
         {
             var normal = charState.HasWritten ? float.Lerp(charState.LastWritten, 1f, Configuration.Speed) : 1f;
-            WriteScale(actor, draw, ref charState, normal, 1f);
+            WriteScale(actor, draw, ref charState, normal, 1f, AnimateScale(true, charState.BaseScale), true);
             ContentIdToCharacterScaleMap[actor->ContentId] = charState;
             return;
         }
@@ -673,7 +722,7 @@ public sealed class Plugin : IDalamudPlugin
                 var alpha = 1f - MathF.Exp(-(float)delta / 0.08f);
                 synced = float.Lerp(charState.LastWritten, syncedTarget, alpha);
             }
-            WriteScale(actor, draw, ref charState, synced, 1f);
+            WriteScale(actor, draw, ref charState, synced, 1f, AnimateScale(false, charState.BaseScale), false);
             ContentIdToCharacterScaleMap[actor->ContentId] = charState;
             return;
         }
@@ -689,6 +738,13 @@ public sealed class Plugin : IDalamudPlugin
             charState.AwaitLoad = false;
             charState.HasWritten = false;
         }
+        else if (charState.HasWritten && MathF.Abs(observed - charState.LastWritten) > ScaleEpsilon && MathF.Abs(observed - actor->Scale) <= ScaleEpsilon)
+        {
+            if (isLocalPlayer)
+                NoteScaleEvent("Game reapplied " + observed.ToString("0.###") + ", kept " + charState.LastWritten.ToString("0.###") + ((nint)draw != charState.LastDraw ? " (new model)" : ""));
+            charState.Outside = false;
+            charState.OutsideStableSince = 0;
+        }
         else if (charState.HasWritten && MathF.Abs(observed - charState.LastWritten) > ScaleEpsilon)
         {
             if (!HoldForStable(ref charState, observed, logOutside: true, actor))
@@ -700,6 +756,14 @@ public sealed class Plugin : IDalamudPlugin
             charState.BaseScale = observed / factor;
             charState.Outside = false;
             charState.OutsideStableSince = 0;
+            if (isLocalPlayer && hasChosenScale)
+            {
+                var adopted = Director.Clamp(charState.BaseScale);
+                NoteScaleEvent("Outside write, chosen " + chosenScale.ToString("0.###") + " -> " + adopted.ToString("0.###"));
+                chosenScale = adopted;
+                localScale = adopted;
+                charState.BaseScale = adopted;
+            }
         }
         else
         {
@@ -717,7 +781,7 @@ public sealed class Plugin : IDalamudPlugin
         if (isLocalPlayer && Configuration.SizeLimitEnabled)
             target = Director.Clamp(target);
         float scale = charState.HasWritten ? float.Lerp(charState.LastWritten, target, Configuration.Speed) : target;
-        WriteScale(actor, draw, ref charState, scale, healthFactor);
+        WriteScale(actor, draw, ref charState, scale, healthFactor, AnimateScale(isLocalPlayer, charState.BaseScale), isLocalPlayer);
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;
         if (isLocalPlayer)
             localScale = charState.BaseScale;
@@ -743,7 +807,72 @@ public sealed class Plugin : IDalamudPlugin
         return now - charState.OutsideStableSince >= OutsideSettleMs;
     }
 
-    private unsafe void WriteScale(Character* actor, CharacterBase* draw, ref SCCharacterState charState, float scale, float healthFactor)
+    private readonly string[] scaleEvents = new string[3];
+
+    internal IReadOnlyList<string> ScaleEvents => scaleEvents;
+
+    internal void NoteScaleEvent(string text)
+    {
+        var line = DateTime.Now.ToString("HH:mm:ss") + " " + text;
+        if (scaleEvents[0] != null && scaleEvents[0].EndsWith(text, StringComparison.Ordinal))
+            return;
+        scaleEvents[2] = scaleEvents[1];
+        scaleEvents[1] = scaleEvents[0];
+        scaleEvents[0] = line;
+#if DEBUG
+        Logger.Information("Size Change: {Event}", text);
+#else
+        Logger.Debug("Size Change: {Event}", text);
+#endif
+    }
+
+    internal unsafe bool TryLocalDiagnostics(out ScaleDiagnostics info)
+    {
+        info = default;
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return false;
+        var actor = (Character*)player.Address;
+        var draw = (CharacterBase*)actor->DrawObject;
+        ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state);
+        info.Chosen = hasChosenScale ? chosenScale : 0f;
+        info.RenderBase = state.BaseScale;
+        info.LastWritten = state.LastWritten;
+        info.ModelScale = draw != null ? draw->Scale.Y : 0f;
+        info.ObjectScale = actor->Scale;
+        info.Height = actor->Height;
+        info.BaseHeight = state.BaseHeight;
+        info.LastHeight = state.LastHeight;
+        info.Nameplate = actor->NameplateOffsetTarget.Y;
+        info.OwnsActorScale = state.OwnsActorScale;
+        info.ManagesBody = state.ManagesBody;
+        info.Outside = state.Outside;
+        return true;
+    }
+
+    internal unsafe bool TryLocalBodyHeight(out nint actorAddress, out float baseHeight)
+    {
+        actorAddress = 0;
+        baseHeight = 0f;
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return false;
+        var actor = (Character*)player.Address;
+        if (!ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state) || !state.ManagesBody || state.BaseHeight <= ScaleEpsilon)
+            return false;
+        actorAddress = player.Address;
+        baseHeight = state.BaseHeight;
+        return true;
+    }
+
+    private bool AnimateScale(bool local, float baseScale)
+    {
+        if (local && Configuration.AnimationSpeedPastScale && baseScale >= Configuration.AnimationSpeedPast)
+            return Configuration.AnimationSpeedPastEnable;
+        return Configuration.ScaleAnimationSpeed;
+    }
+
+    private unsafe void WriteScale(Character* actor, CharacterBase* draw, ref SCCharacterState charState, float scale, float healthFactor, bool animateScale, bool isLocal)
     {
         float radius = actor->HitboxRadius;
         if (charState.BaseHitbox <= ScaleEpsilon || MathF.Abs(radius - charState.LastHitbox) > ScaleEpsilon)
@@ -753,7 +882,16 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         draw->Scale = new Vector3(scale, scale, scale);
-        actor->Scale = scale;
+        if (animateScale)
+        {
+            actor->Scale = scale;
+            charState.OwnsActorScale = true;
+        }
+        else if (charState.OwnsActorScale)
+        {
+            actor->Scale = 1f;
+            charState.OwnsActorScale = false;
+        }
         float hitbox = charState.BaseHitbox * scale;
         actor->HitboxRadius = hitbox;
         charState.LastHitbox = hitbox;
@@ -761,6 +899,38 @@ public sealed class Plugin : IDalamudPlugin
         charState.LastObserved = scale;
         charState.LastHealthFactor = healthFactor;
         charState.HasWritten = true;
+        charState.LastDraw = (nint)draw;
+        ScaleBody(actor, ref charState, scale, !animateScale || (isLocal && Configuration.CameraFollow));
+    }
+
+    private unsafe void ScaleBody(Character* actor, ref SCCharacterState charState, float scale, bool manage)
+    {
+        var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+        if (!manage)
+        {
+            if (charState.ManagesBody)
+            {
+                actor->Height = charState.BaseHeight * objectScale;
+                actor->NameplateOffset.Y = charState.BaseNameplate * objectScale;
+                actor->NameplateOffsetTarget.Y = charState.BaseNameplate * objectScale;
+                charState.ManagesBody = false;
+            }
+            return;
+        }
+
+        var height = actor->Height;
+        var nameplate = actor->NameplateOffsetTarget.Y;
+        if (!charState.ManagesBody || MathF.Abs(height - charState.LastHeight) > ScaleEpsilon)
+            charState.BaseHeight = height / objectScale;
+        if (!charState.ManagesBody || MathF.Abs(nameplate - charState.LastNameplate) > ScaleEpsilon)
+            charState.BaseNameplate = nameplate / objectScale;
+        charState.ManagesBody = true;
+
+        charState.LastHeight = charState.BaseHeight * scale;
+        charState.LastNameplate = charState.BaseNameplate * scale;
+        actor->Height = charState.LastHeight;
+        actor->NameplateOffset.Y = charState.LastNameplate;
+        actor->NameplateOffsetTarget.Y = charState.LastNameplate;
     }
 
     private unsafe float HealthFactor(Character* actor, bool growFromDamage, bool disable)

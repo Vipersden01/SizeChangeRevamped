@@ -27,6 +27,8 @@ internal sealed class AetherSiphon
 
     public float Debt => debt;
 
+    public int Engaged { get; private set; }
+
     public void OnDutyStarted()
     {
         plugin.Director.RememberDebt(debt);
@@ -52,13 +54,18 @@ internal sealed class AetherSiphon
     public void Tick(double deltaSeconds)
     {
         if (Plugin.ClientState.IsPvP)
+        {
+            Engaged = 0;
             return;
+        }
         var configuration = plugin.Configuration;
         var siphonOn = configuration.AetherSiphon;
-        var track = siphonOn || plugin.Curses.WantsKills;
+        var cursed = plugin.Curses.WantsEnemies;
+        var track = siphonOn || cursed;
         if (!track)
         {
             watched.Clear();
+            Engaged = 0;
             return;
         }
 
@@ -69,9 +76,10 @@ internal sealed class AetherSiphon
         if (sinceScan < ScanInterval)
             return;
         sinceScan = 0f;
-        if (siphonOn && configuration.AetherSiphonDutyOnly && !Plugin.DutyState.IsDutyStarted && !plugin.Curses.WantsKills)
+        if (siphonOn && configuration.AetherSiphonDutyOnly && !Plugin.DutyState.IsDutyStarted && !cursed)
         {
             watched.Clear();
+            Engaged = 0;
             return;
         }
         Scan(configuration, siphonOn);
@@ -118,6 +126,7 @@ internal sealed class AetherSiphon
 
         var now = Environment.TickCount64;
         var inCombat = Plugin.Condition[ConditionFlag.InCombat];
+        var engaged = 0;
         var seen = new HashSet<uint>();
         foreach (var obj in Plugin.ObjectTable)
         {
@@ -140,12 +149,15 @@ internal sealed class AetherSiphon
             {
                 watch.MaxHp = npc.MaxHp;
                 watch.Name = npc.Name.TextValue;
-                if (TargetsParty(npc))
+                var targetsParty = TargetsParty(npc);
+                if (targetsParty)
                     watch.TargetedParty = true;
                 if (inCombat && InRange(player, npc))
                 {
                     watch.Eligible = true;
                     watch.SeenAt = now;
+                    if (targetsParty)
+                        engaged++;
                 }
                 watched[id] = watch;
                 continue;
@@ -154,6 +166,8 @@ internal sealed class AetherSiphon
             watched.Remove(id);
             Award(configuration, player, watch, siphonOn);
         }
+
+        Engaged = engaged;
 
         stale.Clear();
         foreach (var pair in watched)

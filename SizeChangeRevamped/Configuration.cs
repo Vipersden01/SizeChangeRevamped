@@ -13,6 +13,10 @@ public class Configuration : IPluginConfiguration
     public bool AlterAnyone { get; set; } = false;
     // the speed at which the model scales, higher is faster
     public float Speed { get; set; } = 0.01f;
+    public bool ScaleAnimationSpeed { get; set; } = true;
+    public bool AnimationSpeedPastScale { get; set; } = false;
+    public float AnimationSpeedPast { get; set; } = 2f;
+    public bool AnimationSpeedPastEnable { get; set; } = false;
     // the minimum size of the model
     public float MinScaleMultiplier { get; set; } = 0.1f;
     public float MaxScaleMultiplier { get; set; } = 1.0f;
@@ -45,6 +49,21 @@ public class Configuration : IPluginConfiguration
     public int OverAspectedMaxBuffs { get; set; } = 10;
     public bool OverAspectedVuln { get; set; } = false;
     public float OverAspectedVulnPercent { get; set; } = 5f;
+
+    public bool DutyReward { get; set; } = false;
+    public bool DutyRewardShrink { get; set; } = false;
+    public float DutyRewardPercent { get; set; } = 5f;
+
+    public bool QuestXp { get; set; } = false;
+    public bool QuestXpShrink { get; set; } = false;
+    public float XpPercentPerLevel { get; set; } = 10f;
+    public bool QuestPercentEnabled { get; set; } = true;
+    public float QuestPercent { get; set; } = 2f;
+
+    public bool CameraFollow { get; set; } = false;
+    public float CameraMaxZoomScale { get; set; } = 10f;
+    public float CameraHeightOffset { get; set; } = 0f;
+    public bool CameraScaleHeight { get; set; } = true;
 
     public bool Curses { get; set; } = false;
     public int CurseAssignment { get; set; } = 0;
@@ -97,6 +116,12 @@ public class Configuration : IPluginConfiguration
         if (CursePulseMax < CursePulseMin) CursePulseMax = CursePulseMin;
         CurseStackFill = Math.Clamp(CurseStackFill, 0f, 100f);
         MacroCooldown = Math.Clamp(MacroCooldown, 0f, 30f);
+        DutyRewardPercent = Math.Clamp(DutyRewardPercent, 0f, 100f);
+        XpPercentPerLevel = Math.Clamp(XpPercentPerLevel, 0f, 100f);
+        QuestPercent = Math.Clamp(QuestPercent, 0f, 100f);
+        CameraMaxZoomScale = Math.Clamp(CameraMaxZoomScale, 1f, 50f);
+        CameraHeightOffset = Math.Clamp(CameraHeightOffset, -5f, 5f);
+        AnimationSpeedPast = Math.Clamp(AnimationSpeedPast, 0.01f, 100f);
         EnsurePenumbra();
         EnsureSizeMacros();
         if (AetherSiphonFadeSeconds < 5f) AetherSiphonFadeSeconds = 5f;
