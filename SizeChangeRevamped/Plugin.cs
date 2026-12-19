@@ -30,10 +30,15 @@ internal struct ScaleDiagnostics
     public float LastWritten;
     public float ModelScale;
     public float ObjectScale;
-    public float Height;
-    public float BaseHeight;
-    public float LastHeight;
     public float Nameplate;
+    public float PlateExtra;
+    public float PlateWorld;
+    public float CamOffset;
+    public float HeadRest;
+    public float Pose;
+    public float Hitbox;
+    public float HitboxBase;
+    public CharacterModes Mode;
     public bool OwnsActorScale;
     public bool ManagesBody;
     public bool Outside;
@@ -54,11 +59,24 @@ struct SCCharacterState {
     public bool OwnsActorScale;
     public nint LastDraw;
     public bool ManagesBody;
-    public float BaseHeight;
-    public float LastHeight;
     public float BaseNameplate;
     public float LastNameplate;
+    public float LastGameNameplate;
+    public float PoseBase;
+    public float PlatePad;
+    public nint HeadDraw;
+    public float HeadRest;
+    public long HeadRetryAt;
+    public float HeadCandidate;
+    public bool HeadConfirmed;
+    public CharacterModes PoseMode;
+    public nint SyncDraw;
+    public long SyncHoldUntil;
 }
+
+public readonly record struct VisibleSync(string Name, string World, float Scale);
+
+public readonly record struct VisibleCharacter(ulong CharId, string Name, string World);
 
 public sealed class Plugin : IDalamudPlugin
 {
@@ -88,7 +106,11 @@ public sealed class Plugin : IDalamudPlugin
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
     private const float ScaleEpsilon = 0.0001f;
+    private const float NameplateRatio = 0.99f;
+    private const long HeadRetryMs = 100;
     private const long OutsideSettleMs = 500;
+    private const long SyncSettleMs = 1000;
+    private const float HeadRestMatch = 0.01f;
 
     public Configuration Configuration { get; init; }
     private ConfigWindow ConfigWindow { get; init; }
@@ -215,6 +237,8 @@ public sealed class Plugin : IDalamudPlugin
         SizeMacros.Reset();
         QuestXp.Reset();
         CameraFollow.Restore();
+        RestoreLocalBody();
+        RestoreHitboxes();
         Sync.NotifyLoggedOut();
     }
 
@@ -306,6 +330,8 @@ public sealed class Plugin : IDalamudPlugin
         Macros.Clear();
         SizeMacros.Reset();
         CameraFollow.Dispose();
+        RestoreLocalBody();
+        RestoreHitboxes();
         Moodles.Clear();
         ContextMenu.OnMenuOpened -= OnMenuOpened;
         ClientState.Logout -= OnLogout;
@@ -489,6 +515,66 @@ public sealed class Plugin : IDalamudPlugin
 
     internal float CurrentChosenScale() => ScaleBasis();
 
+    internal unsafe bool TryLocalWrittenScale(out float scale)
+    {
+        scale = 1f;
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return false;
+        var id = ((Character*)player.Address)->ContentId;
+        if (!ContentIdToCharacterScaleMap.TryGetValue(id, out var state) || !state.HasWritten)
+            return false;
+        scale = state.LastWritten;
+        return true;
+    }
+
+    public unsafe VisibleSync[] VisibleSynced()
+    {
+        var found = new List<VisibleSync>();
+        var local = ObjectTable.LocalPlayer;
+        var localId = local == null ? 0UL : ((Character*)local.Address)->ContentId;
+        foreach (var actor in ObjectTable.PlayerObjects)
+        {
+            if (actor is not IPlayerCharacter player)
+                continue;
+            var id = ((Character*)player.Address)->ContentId;
+            if (id == 0 || id == localId)
+                continue;
+            if (!ContentIdToCharacterScaleMap.TryGetValue(id, out var state) || !state.Syncing)
+                continue;
+            var name = player.Name.TextValue;
+            if (string.IsNullOrWhiteSpace(name))
+                name = "Synced character";
+            var scale = state.HasWritten ? state.LastWritten : state.BaseScale;
+            found.Add(new VisibleSync(name.Trim(), HomeWorldName(player), scale));
+        }
+        return found.ToArray();
+    }
+
+    public unsafe VisibleCharacter[] VisibleCharacterIds()
+    {
+        var found = new List<VisibleCharacter>();
+        var seen = new HashSet<ulong>();
+        var local = ObjectTable.LocalPlayer;
+        var localId = local == null ? 0UL : ((Character*)local.Address)->ContentId;
+        foreach (var actor in ObjectTable.PlayerObjects)
+        {
+            if (actor is not IPlayerCharacter player)
+                continue;
+            var id = ((Character*)player.Address)->ContentId;
+            if (id == 0 || id == localId)
+                continue;
+            var hashed = CharacterId.FromContentId(id);
+            if (hashed == 0 || !seen.Add(hashed))
+                continue;
+            var name = player.Name.TextValue;
+            if (string.IsNullOrWhiteSpace(name))
+                name = "Synced character";
+            found.Add(new VisibleCharacter(hashed, name.Trim(), HomeWorldName(player)));
+        }
+        return found.ToArray();
+    }
+
     internal bool TrySyncedScale(ulong charId, out float scale)
     {
         foreach (var pair in ContentIdToCharacterScaleMap)
@@ -640,7 +726,12 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var visible = ContentIdToCharacterScaleMap.TryGetValue(localId, out var localState) && localState.HasWritten ? localState.LastWritten : 1f;
-        CameraFollow.Tick(visible);
+        CameraFollow.Tick(visible, PoseFactor(localState));
+        if (!heightCleaned)
+            CleanupLocalHeight();
+#if DEBUG
+        LogDiagnostics();
+#endif
 
         //So this is real stupid but it should work. The functionality of this plugin requires that it update after anything else that might set the scale
         //This should ensure that without costing too much performance, and as an added bonus I don't actually have to handle any IPC nonsense with Customize+
@@ -690,7 +781,15 @@ public sealed class Plugin : IDalamudPlugin
         if (actor == null) return;
 
         var draw = (CharacterBase*)actor->DrawObject;
-        if (draw == null) return;
+        if (draw == null)
+        {
+            if (!isLocalPlayer && ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var missing) && missing.Syncing)
+            {
+                missing.SyncHoldUntil = -1;
+                ContentIdToCharacterScaleMap[actor->ContentId] = missing;
+            }
+            return;
+        }
 
         float observed = draw->Scale.Y;
         ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
@@ -714,8 +813,28 @@ public sealed class Plugin : IDalamudPlugin
         if (charState.Syncing && !isLocalPlayer)
         {
             var syncedTarget = charState.BaseScale;
+            var now = Environment.TickCount64;
+            var rebuilt = false;
+            var pointer = (nint)draw;
+            if (pointer != charState.SyncDraw || charState.SyncHoldUntil == -1)
+            {
+                var returning = charState.SyncDraw != 0 || charState.SyncHoldUntil == -1;
+                charState.SyncDraw = pointer;
+                if (returning)
+                    charState.SyncHoldUntil = now + SyncSettleMs;
+            }
+            if (charState.SyncHoldUntil > 0)
+            {
+                if (now < charState.SyncHoldUntil)
+                {
+                    ContentIdToCharacterScaleMap[actor->ContentId] = charState;
+                    return;
+                }
+                charState.SyncHoldUntil = 0;
+                rebuilt = true;
+            }
             float synced;
-            if (!charState.HasWritten || syncedTarget <= ScaleEpsilon || MathF.Abs(syncedTarget - charState.LastWritten) > syncedTarget * 0.25f)
+            if (rebuilt || !charState.HasWritten || syncedTarget <= ScaleEpsilon || MathF.Abs(syncedTarget - charState.LastWritten) > syncedTarget * 0.25f)
                 synced = syncedTarget;
             else
             {
@@ -840,29 +959,135 @@ public sealed class Plugin : IDalamudPlugin
         info.LastWritten = state.LastWritten;
         info.ModelScale = draw != null ? draw->Scale.Y : 0f;
         info.ObjectScale = actor->Scale;
-        info.Height = actor->Height;
-        info.BaseHeight = state.BaseHeight;
-        info.LastHeight = state.LastHeight;
         info.Nameplate = actor->NameplateOffsetTarget.Y;
+        info.PlateExtra = actor->NameplateOffsetScaleMultiplier;
+        try
+        {
+            Vector3 world;
+            actor->GetNamePlateWorldPosition(&world);
+            info.PlateWorld = world.Y - actor->Position.Y;
+        }
+        catch (Exception)
+        {
+            info.PlateWorld = 0f;
+        }
+        info.CamOffset = actor->CameraOffset.Y;
+        info.HeadRest = state.HeadRest;
+        info.Pose = PoseFactor(state);
+        info.Hitbox = actor->HitboxRadius;
+        info.HitboxBase = state.BaseHitbox;
+        info.Mode = actor->Mode;
         info.OwnsActorScale = state.OwnsActorScale;
         info.ManagesBody = state.ManagesBody;
         info.Outside = state.Outside;
         return true;
     }
 
-    internal unsafe bool TryLocalBodyHeight(out nint actorAddress, out float baseHeight)
+#if DEBUG
+    private readonly float[] diagLogged = new float[14];
+    private readonly float[] diagValues = new float[14];
+    private bool diagManages;
+    private CharacterModes diagMode;
+    private long diagNextAt;
+
+    private void LogDiagnostics()
     {
-        actorAddress = 0;
-        baseHeight = 0f;
+        var now = Environment.TickCount64;
+        if (now < diagNextAt || !TryLocalDiagnostics(out var info))
+            return;
+        CameraFollow.TryDiagnostics(out var gameAim, out var ourAim, out var camExtra);
+        diagValues[0] = info.Chosen;
+        diagValues[1] = info.LastWritten;
+        diagValues[2] = info.ModelScale;
+        diagValues[3] = info.ObjectScale;
+        diagValues[4] = info.Nameplate;
+        diagValues[5] = info.PlateExtra;
+        diagValues[6] = info.PlateWorld;
+        diagValues[7] = info.HeadRest;
+        diagValues[8] = info.CamOffset;
+        diagValues[9] = gameAim;
+        diagValues[10] = ourAim;
+        diagValues[11] = info.Pose;
+        diagValues[12] = info.Hitbox;
+        diagValues[13] = info.HitboxBase;
+
+        var changed = info.ManagesBody != diagManages || info.Mode != diagMode;
+        for (var i = 0; i < diagValues.Length && !changed; i++)
+        {
+            var old = diagLogged[i];
+            var limit = MathF.Max(MathF.Abs(old) * 0.01f, 0.001f);
+            changed = MathF.Abs(diagValues[i] - old) > limit;
+        }
+        if (!changed)
+            return;
+
+        Array.Copy(diagValues, diagLogged, diagValues.Length);
+        diagManages = info.ManagesBody;
+        diagMode = info.Mode;
+        diagNextAt = now + 1000;
+        Logger.Information(
+            "Diag chosen={0:0.###} written={1:0.###} model={2:0.###} object={3:0.###} plate={4:0.###} plateExtra={5:0.###} plateWorld={6:0.###} manages={7} head={8:0.###} pose={9:0.###} camOffset={10:0.###} gameAim={11:0.###} ourAim={12:0.###} camExtra={13:0.###} mode={14} hitbox={15:0.###} hitboxBase={16:0.###}",
+            info.Chosen, info.LastWritten, info.ModelScale, info.ObjectScale, info.Nameplate, info.PlateExtra,
+            info.PlateWorld, info.ManagesBody, info.HeadRest, info.Pose, info.CamOffset, gameAim, ourAim, camExtra,
+            info.Mode, info.Hitbox, info.HitboxBase);
+    }
+#endif
+
+    private bool heightCleaned;
+
+    private unsafe void CleanupLocalHeight()
+    {
+        var headRest = CameraFollow.HeadRest;
+        var player = ObjectTable.LocalPlayer;
+        if (headRest <= ScaleEpsilon || player == null)
+            return;
+        heightCleaned = true;
+        var actor = (Character*)player.Address;
+        var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+        if (actor->Height <= headRest * 1.5f * objectScale)
+            return;
+        var height = headRest * 0.97f * objectScale;
+        NoteScaleEvent("Reset leftover height " + actor->Height.ToString("0.###") + " -> " + height.ToString("0.###"));
+        actor->Height = height;
+    }
+
+    private unsafe void RestoreLocalBody()
+    {
         var player = ObjectTable.LocalPlayer;
         if (player == null)
-            return false;
+            return;
         var actor = (Character*)player.Address;
-        if (!ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state) || !state.ManagesBody || state.BaseHeight <= ScaleEpsilon)
-            return false;
-        actorAddress = player.Address;
-        baseHeight = state.BaseHeight;
-        return true;
+        if (!ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state) || !state.ManagesBody)
+            return;
+        var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+        var draw = (CharacterBase*)actor->DrawObject;
+        var modelScale = draw != null && draw->Scale.Y > ScaleEpsilon ? draw->Scale.Y : objectScale;
+        if (NameplateBase(state) > ScaleEpsilon)
+        {
+            var released = NativePlate(state, objectScale, modelScale);
+            actor->NameplateOffset.Y = released;
+            actor->NameplateOffsetTarget.Y = released;
+        }
+        state.ManagesBody = false;
+        ContentIdToCharacterScaleMap[actor->ContentId] = state;
+    }
+
+    private unsafe void RestoreHitboxes()
+    {
+        foreach (var player in ObjectTable.PlayerObjects)
+        {
+            if (player == null)
+                continue;
+            var actor = (Character*)player.Address;
+            if (!ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state) || state.BaseHitbox <= ScaleEpsilon)
+                continue;
+            if (MathF.Abs(actor->HitboxRadius - state.LastHitbox) > ScaleEpsilon)
+                continue;
+            var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+            actor->HitboxRadius = state.BaseHitbox * objectScale;
+            state.LastHitbox = actor->HitboxRadius;
+            ContentIdToCharacterScaleMap[actor->ContentId] = state;
+        }
     }
 
     private bool AnimateScale(bool local, float baseScale)
@@ -878,9 +1103,15 @@ public sealed class Plugin : IDalamudPlugin
         if (charState.BaseHitbox <= ScaleEpsilon || MathF.Abs(radius - charState.LastHitbox) > ScaleEpsilon)
         {
             float used = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+            // A radius left behind by an earlier session already carries the model scale.
+            if (charState.BaseHitbox <= ScaleEpsilon && draw->Scale.Y > ScaleEpsilon && MathF.Abs(draw->Scale.Y - used) > ScaleEpsilon)
+                used = draw->Scale.Y;
             charState.BaseHitbox = radius / used;
         }
 
+        float priorObjectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
+        float priorModelScale = charState.HasWritten && charState.LastWritten > ScaleEpsilon ? charState.LastWritten
+            : draw->Scale.Y > ScaleEpsilon ? draw->Scale.Y : 1f;
         draw->Scale = new Vector3(scale, scale, scale);
         if (animateScale)
         {
@@ -900,38 +1131,158 @@ public sealed class Plugin : IDalamudPlugin
         charState.LastHealthFactor = healthFactor;
         charState.HasWritten = true;
         charState.LastDraw = (nint)draw;
-        ScaleBody(actor, ref charState, scale, !animateScale || (isLocal && Configuration.CameraFollow));
+        HeadRestOf(draw, ref charState);
+        ScaleBody(actor, ref charState, scale, priorObjectScale, priorModelScale, !animateScale || (isLocal && Configuration.CameraFollow), isLocal);
     }
 
-    private unsafe void ScaleBody(Character* actor, ref SCCharacterState charState, float scale, bool manage)
+    private long plateNoteAt;
+
+    private void NoteGamePlate(float plate, float objectScale, float modelScale, CharacterModes mode, float poseBase)
+    {
+        var now = Environment.TickCount64;
+        if (now < plateNoteAt)
+            return;
+        plateNoteAt = now + 500;
+        NoteScaleEvent("Game plate " + plate.ToString("0.###") + " object " + objectScale.ToString("0.###") + " model " + modelScale.ToString("0.###")
+            + " mode " + mode + " -> base " + poseBase.ToString("0.###"));
+    }
+
+    private static unsafe float HeadRestOf(CharacterBase* draw, ref SCCharacterState state)
+    {
+        if (draw == null)
+            return state.HeadRest;
+        var pointer = (nint)draw;
+        if (pointer != state.HeadDraw)
+        {
+            state.HeadDraw = pointer;
+            state.HeadCandidate = 0;
+            state.HeadConfirmed = false;
+            state.HeadRetryAt = 0;
+        }
+        if (state.HeadConfirmed)
+            return state.HeadRest;
+        var now = Environment.TickCount64;
+        if (now < state.HeadRetryAt)
+            return state.HeadRest;
+        state.HeadRetryAt = now + HeadRetryMs;
+        var read = HeadBone.ReadRest(draw);
+        if (read <= ScaleEpsilon)
+            return state.HeadRest;
+        if (state.HeadCandidate > ScaleEpsilon && MathF.Abs(read - state.HeadCandidate) <= HeadRestMatch)
+        {
+            state.HeadRest = read;
+            state.HeadConfirmed = true;
+            return state.HeadRest;
+        }
+        state.HeadCandidate = read;
+        return state.HeadRest;
+    }
+
+    // Plate height per unit of scale for the current stance, as last resolved by ScaleBody.
+    private static float NameplateBase(in SCCharacterState state)
+    {
+        if (state.PoseBase > ScaleEpsilon)
+            return state.PoseBase;
+        return state.HeadRest > ScaleEpsilon ? state.HeadRest * NameplateRatio : state.BaseNameplate;
+    }
+
+    // The small part of the game's plate offset that follows the model scale instead of the object scale.
+    private static float PlatePadOf(in SCCharacterState state)
+        => state.PlatePad > ScaleEpsilon ? state.PlatePad : state.HeadRest * NameplateRatio * 0.03f;
+
+    // The value the game itself would hold for this stance at these scales.
+    private static float NativePlate(in SCCharacterState state, float objectScale, float modelScale)
+    {
+        var pad = PlatePadOf(state);
+        return (NameplateBase(state) - pad) * objectScale + pad * modelScale;
+    }
+
+    private static float PoseFactor(in SCCharacterState state)
+    {
+        var standing = state.HeadRest * NameplateRatio;
+        if (!state.ManagesBody || standing <= ScaleEpsilon || state.PoseBase <= ScaleEpsilon)
+            return 1f;
+        return Math.Clamp(state.PoseBase / standing, 0.2f, 3f);
+    }
+
+    // The game places the plate at feet + NameplateOffset.Y + NameplateOffsetScaleMultiplier * Scale.
+    // Its own offset is stance * objectScale + pad * modelScale, so the pad is taken out before the value is rescaled.
+    private unsafe void ScaleBody(Character* actor, ref SCCharacterState charState, float scale, float priorObjectScale, float priorModelScale, bool manage, bool isLocal)
     {
         var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
         if (!manage)
         {
             if (charState.ManagesBody)
             {
-                actor->Height = charState.BaseHeight * objectScale;
-                actor->NameplateOffset.Y = charState.BaseNameplate * objectScale;
-                actor->NameplateOffsetTarget.Y = charState.BaseNameplate * objectScale;
+                var released = NativePlate(charState, objectScale, scale);
+                actor->NameplateOffset.Y = released;
+                actor->NameplateOffsetTarget.Y = released;
                 charState.ManagesBody = false;
             }
             return;
         }
 
-        var height = actor->Height;
+#if DEBUG
+        if (!charState.ManagesBody && actor->NameplateOffsetScaleMultiplier == 1f
+            && actor->ObjectKind == FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc)
+        {
+            actor->NameplateOffsetScaleMultiplier = 0f;
+            NoteScaleEvent("Reset leftover nameplate extra 1 -> 0");
+        }
+#endif
+
+        var standing = charState.HeadRest * NameplateRatio;
+        var mode = actor->Mode;
+        var normal = mode is CharacterModes.Normal or CharacterModes.None;
+        var modeSteady = mode == charState.PoseMode;
+        if (!modeSteady)
+            charState.PoseMode = mode;
+        var poseSettled = charState.HeadConfirmed && modeSteady;
         var nameplate = actor->NameplateOffsetTarget.Y;
-        if (!charState.ManagesBody || MathF.Abs(height - charState.LastHeight) > ScaleEpsilon)
-            charState.BaseHeight = height / objectScale;
-        if (!charState.ManagesBody || MathF.Abs(nameplate - charState.LastNameplate) > ScaleEpsilon)
-            charState.BaseNameplate = nameplate / objectScale;
+        var first = !charState.ManagesBody;
+        var gameWrote = false;
+        if (poseSettled && (first || IsNewGameValue(nameplate, charState.LastNameplate, charState.LastGameNameplate)))
+        {
+            charState.LastGameNameplate = nameplate;
+            if (nameplate > ScaleEpsilon)
+            {
+                var spread = priorModelScale - priorObjectScale;
+                if (!first && normal && standing > ScaleEpsilon && spread > 1f)
+                {
+                    var measured = (nameplate - standing * priorObjectScale) / spread;
+                    if (measured >= 0f && measured <= standing * 0.1f)
+                        charState.PlatePad = measured;
+                }
+                var pad = PlatePadOf(charState);
+                var found = (nameplate - pad * priorModelScale) / priorObjectScale + pad;
+                charState.BaseNameplate = standing > ScaleEpsilon ? Math.Clamp(found, standing * 0.2f, standing * 3f) : found;
+                gameWrote = !first;
+            }
+        }
         charState.ManagesBody = true;
 
-        charState.LastHeight = charState.BaseHeight * scale;
-        charState.LastNameplate = charState.BaseNameplate * scale;
-        actor->Height = charState.LastHeight;
+        // Standing always uses the skeleton, so a redraw cannot move it. Other stances follow the game's value
+        // only once the new model and its stance have held still. Until then the pose already in use stays.
+        if (poseSettled || charState.PoseBase <= ScaleEpsilon)
+        {
+            if (standing <= ScaleEpsilon)
+                charState.PoseBase = charState.BaseNameplate;
+            else if (normal || charState.BaseNameplate <= ScaleEpsilon)
+                charState.PoseBase = standing;
+            else
+                charState.PoseBase = charState.BaseNameplate;
+        }
+        if (gameWrote && isLocal)
+            NoteGamePlate(nameplate, priorObjectScale, priorModelScale, mode, charState.PoseBase);
+
+        var extra = actor->NameplateOffsetScaleMultiplier;
+        charState.LastNameplate = charState.PoseBase * scale + extra * (scale - objectScale);
         actor->NameplateOffset.Y = charState.LastNameplate;
         actor->NameplateOffsetTarget.Y = charState.LastNameplate;
     }
+
+    private static bool IsNewGameValue(float value, float written, float lastGame)
+        => MathF.Abs(value - written) > ScaleEpsilon && MathF.Abs(value - lastGame) > ScaleEpsilon;
 
     private unsafe float HealthFactor(Character* actor, bool growFromDamage, bool disable)
     {

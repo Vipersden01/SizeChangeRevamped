@@ -6,6 +6,13 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.9.1",
+        [
+            "Sync tab reorganized into Visible, Online / Paused by you, and Offline / Paused by other, with a search and sort button",
+            "Visible shows paired people near you, with pause and remove",
+            "Characters on this account moved to its own section above account management",
+            "Fixed several testing bugs.",
+        ]),
         new("2.0.9.0",
         [
             "(New) Duty Completion Reward, grow or shrink by a set % when you clear a duty",

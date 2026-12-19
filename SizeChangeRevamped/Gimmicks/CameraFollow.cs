@@ -4,6 +4,7 @@ using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using CharacterBase = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase;
 
 namespace SizeChange.Gimmicks;
 
@@ -21,18 +22,35 @@ internal sealed unsafe class CameraFollow : IDisposable
     private float writtenMin;
     private float writtenMax;
     private float lastScale = 1f;
-    private const float AimRatio = 0.5085f;
+    private const float AimRatio = 0.77f;
+    private const long HeadRetryMs = 100;
+    private nint headDraw;
+    private float headRest;
+    private float headCandidate;
+    private bool headReady;
+    private long headRetryAt;
+    private const float PoseSmoothSeconds = 0.15f;
+    private const float TiltSmoothSeconds = 0.5f;
+    private const float TiltLimit = 0.5f;
+    private bool pivotApplied;
     private float gameAim;
     private float targetAim;
     private float heightScale = 1f;
-    private float appliedHeight;
+    private float pose = 1f;
+    private long poseAt;
+    private float tiltExtra;
+    private bool tiltReady;
+    private long tiltAt;
+    private float tiltScale;
+    private float tiltPose;
+    private float tiltFeet;
 
     public CameraFollow(Plugin plugin)
     {
         this.plugin = plugin;
     }
 
-    public void Tick(float scale)
+    public void Tick(float scale, float poseFactor)
     {
         var configuration = plugin.Configuration;
         if (!configuration.CameraFollow || scale <= Epsilon)
@@ -41,15 +59,27 @@ internal sealed unsafe class CameraFollow : IDisposable
             return;
         }
 
+        if (float.IsNaN(poseFactor) || poseFactor <= Epsilon)
+            poseFactor = 1f;
         var camera = MainCamera();
         if (camera == null)
             return;
-        if (Paused(camera))
+        if (Paused(camera) && !ModelMissing())
         {
             lastScale = scale;
             heightScale = 0f;
+            pose = poseFactor;
+            poseAt = 0;
+            ReleasePivot();
             return;
         }
+
+        var now = Environment.TickCount64;
+        if (!active || poseAt == 0)
+            pose = poseFactor;
+        else
+            pose += (poseFactor - pose) * Blend(now - poseAt, PoseSmoothSeconds);
+        poseAt = now;
 
         if (!active)
         {
@@ -79,11 +109,14 @@ internal sealed unsafe class CameraFollow : IDisposable
 
         heightScale = configuration.CameraScaleHeight ? scale : 1f;
         EnsureHook(camera);
+        ApplyPivot();
     }
 
     public void Restore()
     {
         heightScale = 0f;
+        poseAt = 0;
+        ReleasePivot();
         if (!active)
             return;
         active = false;
@@ -103,13 +136,18 @@ internal sealed unsafe class CameraFollow : IDisposable
         updateHook = null;
     }
 
-    internal bool TryDiagnostics(out float game, out float target, out float shift)
+    internal float HeadRest => headRest;
+
+    internal bool TryDiagnostics(out float game, out float target, out float extra)
     {
         game = gameAim;
         target = targetAim;
-        shift = appliedHeight;
+        extra = tiltExtra;
         return active;
     }
+
+    private static float Blend(long elapsedMs, float seconds)
+        => 1f - MathF.Exp(-Math.Clamp(elapsedMs / 1000f, 0f, 0.25f) / seconds);
 
     private static float MinFactor(float scale, Configuration configuration) => Math.Min(scale, configuration.CameraMaxZoomScale);
 
@@ -152,36 +190,147 @@ internal sealed unsafe class CameraFollow : IDisposable
     private void Detour(Camera* camera)
     {
         var main = camera == MainCamera();
-        if (main && appliedHeight != 0f)
-            Shift(camera, -appliedHeight);
+        if (main)
+            ApplyPivot();
         updateHook!.Original(camera);
         if (!main)
             return;
-        appliedHeight = 0f;
         gameAim = 0f;
-        targetAim = 0f;
         try
         {
-            if (!active || heightScale <= Epsilon || !plugin.TryLocalBodyHeight(out var actorAddress, out var baseHeight))
+            var player = Plugin.ObjectTable.LocalPlayer;
+            if (player == null)
                 return;
-            var actor = (GameObject*)actorAddress;
+            var actor = (GameObject*)player.Address;
             gameAim = camera->CameraBase.SceneCamera.LookAtVector.Y - actor->Position.Y;
-            targetAim = baseHeight * AimRatio * lastScale + plugin.Configuration.CameraHeightOffset * heightScale;
-            var shift = targetAim - gameAim;
-            if (float.IsNaN(shift) || float.IsInfinity(shift) || MathF.Abs(shift) <= Epsilon)
-                return;
-            Shift(camera, shift);
-            appliedHeight = shift;
+            MeasureTilt(gameAim - actor->CameraOffset.Y, actor->Position.Y);
         }
         catch (Exception ex)
         {
-            Plugin.Logger.Debug(ex, "Camera height offset skipped");
+            Plugin.Logger.Debug(ex, "Camera aim reading skipped");
         }
     }
 
-    private static void Shift(Camera* camera, float y)
+    // The game aims a fixed distance below the pivot. Sample it only while size and footing are steady,
+    // so the camera's own catch-up lag is not mistaken for it.
+    private void MeasureTilt(float extra, float feet)
     {
-        camera->CameraBase.SceneCamera.Object.Position.Y += y;
-        camera->CameraBase.SceneCamera.LookAtVector.Y += y;
+        var now = Environment.TickCount64;
+        var steady = MathF.Abs(lastScale - tiltScale) <= Epsilon && MathF.Abs(pose - tiltPose) <= 0.001f && MathF.Abs(feet - tiltFeet) <= 0.001f;
+        tiltScale = lastScale;
+        tiltPose = pose;
+        tiltFeet = feet;
+        if (!pivotApplied || heightScale <= Epsilon)
+        {
+            tiltAt = 0;
+            return;
+        }
+        if (!steady || float.IsNaN(extra) || float.IsInfinity(extra))
+        {
+            tiltAt = now;
+            return;
+        }
+        extra = Math.Clamp(extra, -TiltLimit, 0f);
+        if (!tiltReady)
+            tiltExtra = extra;
+        else if (tiltAt != 0)
+            tiltExtra += (extra - tiltExtra) * Blend(now - tiltAt, TiltSmoothSeconds);
+        tiltReady = true;
+        tiltAt = now;
+    }
+
+    // The game's camera pivots on feet + GameObject.CameraOffset, then runs its own ground and wall checks.
+    private void ApplyPivot()
+    {
+        if (!active || heightScale <= Epsilon)
+            return;
+        try
+        {
+            var player = Plugin.ObjectTable.LocalPlayer;
+            if (player == null)
+                return;
+            var actor = (GameObject*)player.Address;
+            var head = HeadRestHeight((CharacterBase*)actor->DrawObject);
+            if (head <= Epsilon)
+                return;
+            var aim = head * AimRatio * pose * lastScale + plugin.Configuration.CameraHeightOffset * heightScale;
+            if (float.IsNaN(aim) || float.IsInfinity(aim))
+                return;
+            if (!pivotApplied)
+                plugin.NoteScaleEvent("Camera pivot was " + actor->CameraOffsetTarget.Y.ToString("0.###") + " at object scale " + actor->Scale.ToString("0.###"));
+            // Below size 1 the game's fixed downward shift would swallow the whole character, so shrink it with the size.
+            var pivot = lastScale < 1f ? aim + tiltExtra * (lastScale - 1f) : aim;
+            actor->CameraOffset.Y = pivot;
+            actor->CameraOffsetTarget.Y = pivot;
+            targetAim = aim;
+            pivotApplied = true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Logger.Debug(ex, "Camera pivot skipped");
+        }
+    }
+
+    private void ReleasePivot()
+    {
+        if (!pivotApplied)
+            return;
+        pivotApplied = false;
+        targetAim = 0f;
+        try
+        {
+            var player = Plugin.ObjectTable.LocalPlayer;
+            if (player == null || headRest <= Epsilon)
+                return;
+            var actor = (GameObject*)player.Address;
+            var scale = lastScale > Epsilon ? lastScale : (actor->Scale > Epsilon ? actor->Scale : 1f);
+            var aim = headRest * AimRatio * pose * scale;
+            actor->CameraOffset.Y = aim;
+            actor->CameraOffsetTarget.Y = aim;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Logger.Debug(ex, "Camera pivot release skipped");
+        }
+    }
+
+    private static bool ModelMissing()
+    {
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null)
+            return true;
+        var actor = (GameObject*)player.Address;
+        return actor->DrawObject == null;
+    }
+
+    private float HeadRestHeight(CharacterBase* draw)
+    {
+        if (draw == null)
+            return headRest;
+        var pointer = (nint)draw;
+        if (pointer != headDraw)
+        {
+            headDraw = pointer;
+            headCandidate = 0;
+            headReady = false;
+            headRetryAt = 0;
+        }
+        if (headReady)
+            return headRest;
+        var now = Environment.TickCount64;
+        if (now < headRetryAt)
+            return headRest;
+        headRetryAt = now + HeadRetryMs;
+        var read = HeadBone.ReadRest(draw);
+        if (read <= Epsilon)
+            return headRest;
+        if (headCandidate > Epsilon && MathF.Abs(read - headCandidate) <= 0.01f)
+        {
+            headRest = read;
+            headReady = true;
+            return headRest;
+        }
+        headCandidate = read;
+        return headRest;
     }
 }

@@ -33,7 +33,7 @@ public readonly record struct ClaimResult(bool Owned, bool Verified);
 
 public readonly record struct OwnedCharacter(ulong CharId, bool Verified);
 
-public readonly record struct PairInfo(string Code, bool Mutual, bool PausedByMe, bool PausedByThem, bool Online);
+public readonly record struct PairInfo(string Code, bool Mutual, bool PausedByMe, bool PausedByThem, bool Online, ulong CharId = 0);
 
 public readonly record struct PairRequest(string Id, string Name, string World);
 
@@ -166,12 +166,16 @@ public sealed class SyncApi : IDisposable
                 var pairCode = item.GetProperty("pairCode").GetString();
                 if (string.IsNullOrEmpty(pairCode))
                     continue;
+                ulong charId = 0;
+                if (item.TryGetProperty("charId", out var idValue) && idValue.ValueKind == JsonValueKind.String)
+                    ulong.TryParse(idValue.GetString(), out charId);
                 rows.Add(new PairInfo(
                     pairCode,
                     Flag(item, "mutual"),
                     Flag(item, "pausedByMe"),
                     Flag(item, "pausedByThem"),
-                    Flag(item, "online")));
+                    Flag(item, "online"),
+                    charId));
             }
         }
         var requests = new List<PairRequest>();

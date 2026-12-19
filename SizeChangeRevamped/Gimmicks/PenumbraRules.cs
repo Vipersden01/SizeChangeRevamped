@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
 
@@ -50,6 +51,8 @@ internal sealed class PenumbraRules
     private string macroRuleId = "";
     private string? macroPendingId;
     private long macroPendingSince;
+    private bool modelMissing;
+    private bool suppressRedraw;
 
     public PenumbraRules(Plugin plugin)
     {
@@ -89,7 +92,7 @@ internal sealed class PenumbraRules
         if (!plugin.Configuration.PenumbraRulesEnabled)
         {
             TickMacros(false);
-            if (HasPendingRestore && Environment.TickCount64 >= nextChangeAt)
+            if (HasPendingRestore && ModelReady() && Environment.TickCount64 >= nextChangeAt)
             {
                 Restore();
                 nextChangeAt = Environment.TickCount64 + ChangeCooldownMs;
@@ -105,9 +108,28 @@ internal sealed class PenumbraRules
         checkWait = 0;
         if (!Probe(false) || !EnsureLists())
             return;
+        if (!ModelReady())
+        {
+            modelMissing = true;
+            return;
+        }
+        if (modelMissing)
+            suppressRedraw = true;
+        var spawned = modelMissing;
+        modelMissing = false;
 
         var rules = plugin.Configuration.PenumbraRules;
         var match = FirstMatch(plugin.Director.Current);
+        if (!plugin.TryLocalWrittenScale(out var written))
+            written = plugin.Director.Current;
+        if (!DestinationReached(match, written))
+        {
+            if (spawned && AppliedIndex() is var applied && applied >= 0 && Commit(applied, allowRedraw: false) != CommitResult.Done)
+                modelMissing = true;
+            suppressRedraw = false;
+            return;
+        }
+
         var matchId = match < 0 || rules == null || match >= rules.Count ? "" : rules[match].Id ?? "";
         var now = Environment.TickCount64;
         if (pendingId == null || matchId != pendingId)
@@ -117,6 +139,15 @@ internal sealed class PenumbraRules
         }
         if (dirty)
             pendingSince = now - DebounceMs;
+        if (spawned && matchId == appliedId)
+        {
+            var repair = Commit(match, allowRedraw: false);
+            if (repair != CommitResult.Done)
+                modelMissing = true;
+            else
+                suppressRedraw = false;
+            return;
+        }
         if (now - pendingSince < DebounceMs)
             return;
         if (matchId == appliedId && !dirty)
@@ -124,12 +155,13 @@ internal sealed class PenumbraRules
         if (now < nextChangeAt)
             return;
 
-        var result = Commit(match);
+        var result = Commit(match, allowRedraw: !suppressRedraw);
         if (result == CommitResult.Idle)
             return;
         nextChangeAt = now + ChangeCooldownMs;
         if (result == CommitResult.Retry)
             return;
+        suppressRedraw = false;
         dirty = false;
         appliedId = matchId;
     }
@@ -206,29 +238,44 @@ internal sealed class PenumbraRules
         dirty = false;
         if (!HasPendingRestore)
             return;
-        if (!Probe(true))
+        if (!Probe(true) || Plugin.ObjectTable.LocalPlayer == null)
             return;
-        var player = Plugin.ObjectTable.LocalPlayer;
-        if (player == null)
-            return;
-        var index = (int)player.ObjectIndex;
-        try
-        {
-            if (!RestoreOtherMods(null))
-                return;
-            if (!RestoreCollection(index))
-                return;
-            Redraw(index);
-        }
-        catch (Exception ex)
-        {
-            WarnOnce(ex, "Penumbra did not restore your setup");
-        }
+        Commit(-1, ModelReady());
     }
 
     private bool HasPendingRestore => collectionSaved || savedMods.Count > 0;
 
-    private CommitResult Commit(int match)
+    private static unsafe bool ModelReady()
+    {
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null)
+            return false;
+        var actor = (Character*)player.Address;
+        return actor->DrawObject != null;
+    }
+
+    private int AppliedIndex()
+    {
+        var rules = plugin.Configuration.PenumbraRules;
+        if (rules == null || string.IsNullOrEmpty(appliedId))
+            return -1;
+        for (var i = 0; i < rules.Count; i++)
+        {
+            if (rules[i] != null && rules[i].Id == appliedId)
+                return i;
+        }
+        return -1;
+    }
+
+    private bool DestinationReached(int destination, float written)
+    {
+        var rules = plugin.Configuration.PenumbraRules;
+        if (destination < 0 || rules == null || destination >= rules.Count || rules[destination] == null)
+            return FirstMatch(written) < 0;
+        return SizeMatches(rules[destination], written);
+    }
+
+    private CommitResult Commit(int match, bool allowRedraw)
     {
         var player = Plugin.ObjectTable.LocalPlayer;
         if (player == null)
@@ -240,36 +287,36 @@ internal sealed class PenumbraRules
         var index = (int)player.ObjectIndex;
         try
         {
-            var keep = rule != null && rule.Kind != PenumbraRuleKind.Collection ? rule.Id : null;
-            if (!RestoreOtherMods(keep))
+            var changed = false;
+            var keep = rule != null && rule.Kind is PenumbraRuleKind.ModOn or PenumbraRuleKind.ModOff && TryModKey(rule, out var modKey) ? modKey : null;
+            if (!RestoreOtherMods(keep, ref changed))
                 return CommitResult.Retry;
             if (rule == null || rule.Kind != PenumbraRuleKind.Collection)
             {
-                if (!RestoreCollection(index))
+                if (!RestoreCollection(index, ref changed))
                     return CommitResult.Retry;
             }
             if (rule == null)
             {
-                Redraw(index);
+                if (allowRedraw && changed)
+                    Redraw(index, "restore");
                 return CommitResult.Done;
             }
             if (rule.Kind == PenumbraRuleKind.Macro)
             {
-                var restored = HasPendingRestore;
-                if (!RestoreOtherMods(null))
+                if (!RestoreOtherMods(null, ref changed) || !RestoreCollection(index, ref changed))
                     return CommitResult.Retry;
-                if (!RestoreCollection(index))
-                    return CommitResult.Retry;
-                if (restored)
-                    Redraw(index);
+                if (allowRedraw && changed)
+                    Redraw(index, "restore");
                 return CommitResult.Done;
             }
             var applied = rule.Kind == PenumbraRuleKind.Collection
-                ? ApplyCollection(index, rule)
-                : ApplyMod(rule);
+                ? ApplyCollection(index, rule, ref changed)
+                : ApplyMod(rule, ref changed);
             if (!applied)
                 return CommitResult.Retry;
-            Redraw(index);
+            if (allowRedraw && changed)
+                Redraw(index, RuleReason(rule));
             return CommitResult.Done;
         }
         catch (Exception ex)
@@ -279,8 +326,18 @@ internal sealed class PenumbraRules
         }
     }
 
-    private void Redraw(int objectIndex)
+    private static string RuleReason(PenumbraRule rule)
     {
+        if (!string.IsNullOrEmpty(rule.ModName))
+            return rule.ModName;
+        if (!string.IsNullOrEmpty(rule.CollectionName))
+            return rule.CollectionName;
+        return "rule";
+    }
+
+    private void Redraw(int objectIndex, string reason)
+    {
+        Plugin.Logger.Information("Penumbra redraw {Reason}", reason);
         try
         {
             redrawObject.Invoke(objectIndex, RedrawType.Redraw);
@@ -291,22 +348,27 @@ internal sealed class PenumbraRules
         }
     }
 
-    private bool ApplyCollection(int objectIndex, PenumbraRule rule)
+    private bool ApplyCollection(int objectIndex, PenumbraRule rule, ref bool changed)
     {
         if (!TryCollection(rule.CollectionId, out var target))
             return true;
+        var current = getCollectionForObject.Invoke(objectIndex);
+        if (!current.ObjectValid)
+            return false;
+        if (current.IndividualSet && current.EffectiveCollection.Id == target)
+            return true;
         if (!collectionSaved)
         {
-            var current = getCollectionForObject.Invoke(objectIndex);
-            if (!current.ObjectValid)
-                return false;
             collectionSaved = true;
             collectionHadIndividual = current.IndividualSet;
             savedCollectionId = current.EffectiveCollection.Id;
         }
         var (code, _) = setCollectionForObject.Invoke(objectIndex, target, true, true);
-        if (code is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
+        if (code == PenumbraApiEc.NothingChanged)
+            return true;
+        if (code == PenumbraApiEc.Success)
         {
+            changed = true;
             Plugin.Logger.Debug("Penumbra collection {Name}", rule.CollectionName);
             return true;
         }
@@ -314,48 +376,63 @@ internal sealed class PenumbraRules
         return false;
     }
 
-    private bool ApplyMod(PenumbraRule rule)
+    private bool ApplyMod(PenumbraRule rule, ref bool changed)
     {
-        if (!TryCollection(rule.CollectionId, out var collectionId) || string.IsNullOrEmpty(rule.ModDirectory))
+        if (!TryModKey(rule, out var key) || !TryCollection(rule.CollectionId, out var collectionId))
             return true;
-        var wantOn = rule.Kind == PenumbraRuleKind.ModOn;
-        if (!savedMods.TryGetValue(rule.Id, out var saved) || !SameTarget(rule, saved))
+        if (!savedMods.TryGetValue(key, out var saved))
         {
-            var read = getCurrentModSettings.Invoke(collectionId, rule.ModDirectory, "", false);
-            if (read.Item1 != PenumbraApiEc.Success || read.Item2 == null)
+            if (!TryReadMod(collectionId, rule.ModDirectory, out var enabled, out var inherited, out var options, out var missing))
             {
-                if (read.Item1 is PenumbraApiEc.ModMissing or PenumbraApiEc.CollectionMissing)
+                if (missing)
                 {
                     WarnOnce(null, "Penumbra could not find " + ModLabel(rule.ModDirectory, rule.ModName) + ".");
                     return true;
                 }
-                WarnOnce(null, "Penumbra did not read the mod (" + read.Item1 + ")");
+                WarnOnce(null, "Penumbra did not read the mod");
                 return false;
             }
-            var settings = read.Item2.Value;
-            savedMods[rule.Id] = new SavedMod(collectionId, rule.ModDirectory, settings.Item1, settings.Item4, CopyOptions(settings.Item3));
+            saved = new SavedMod(collectionId, rule.ModDirectory, enabled, inherited, options);
+            savedMods[key] = saved;
         }
-        var code = trySetMod.Invoke(collectionId, rule.ModDirectory, wantOn, "");
-        if (code is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
+        if (!TryReadMod(collectionId, rule.ModDirectory, out var liveEnabled, out _, out var liveOptions, out var liveMissing))
         {
-            Plugin.Logger.Debug("Penumbra mod {Name} {State}", rule.ModName, wantOn ? "on" : "off");
-            if (!savedMods.TryGetValue(rule.Id, out saved))
+            if (liveMissing)
+            {
+                savedMods.Remove(key);
+                WarnOnce(null, "Penumbra could not find " + ModLabel(rule.ModDirectory, rule.ModName) + ".");
                 return true;
-            if (rule.Advanced)
-                return ApplyOptions(collectionId, rule, saved);
-            return RestoreChangedOptions(saved);
+            }
+            WarnOnce(null, "Penumbra did not read the mod");
+            return false;
         }
-        if (code is PenumbraApiEc.ModMissing or PenumbraApiEc.CollectionMissing)
-        {
-            savedMods.Remove(rule.Id);
-            WarnOnce(null, "Penumbra could not find " + ModLabel(rule.ModDirectory, rule.ModName) + ".");
+        if (ModStateMatches(rule, saved, liveEnabled, liveOptions))
             return true;
+        var wantOn = rule.Kind == PenumbraRuleKind.ModOn;
+        if (liveEnabled != wantOn)
+        {
+            var code = trySetMod.Invoke(collectionId, rule.ModDirectory, wantOn, "");
+            if (code is PenumbraApiEc.ModMissing or PenumbraApiEc.CollectionMissing)
+            {
+                savedMods.Remove(key);
+                WarnOnce(null, "Penumbra could not find " + ModLabel(rule.ModDirectory, rule.ModName) + ".");
+                return true;
+            }
+            if (code == PenumbraApiEc.Success)
+                changed = true;
+            else if (code != PenumbraApiEc.NothingChanged)
+            {
+                WarnOnce(null, "Penumbra did not change the mod (" + code + ")");
+                return false;
+            }
         }
-        WarnOnce(null, "Penumbra did not change the mod (" + code + ")");
-        return false;
+        Plugin.Logger.Debug("Penumbra mod {Name} {State}", rule.ModName, wantOn ? "on" : "off");
+        return rule.Advanced
+            ? ApplyOptions(collectionId, rule, saved, liveOptions, ref changed)
+            : RestoreChangedOptions(saved, liveOptions, ref changed);
     }
 
-    private bool ApplyOptions(Guid collectionId, PenumbraRule rule, SavedMod saved)
+    private bool ApplyOptions(Guid collectionId, PenumbraRule rule, SavedMod saved, Dictionary<string, List<string>> live, ref bool changed)
     {
         var wanted = new HashSet<string>();
         if (rule.Options != null)
@@ -374,7 +451,14 @@ internal sealed class PenumbraRules
         }
         foreach (var group in dropped)
         {
-            if (!RestoreGroup(saved, group))
+            live.TryGetValue(group, out var have);
+            saved.Options.TryGetValue(group, out var baseline);
+            if (SameList(have, baseline))
+            {
+                saved.ChangedGroups.Remove(group);
+                continue;
+            }
+            if (!RestoreGroup(saved, group, ref changed))
                 return false;
             saved.ChangedGroups.Remove(group);
         }
@@ -412,12 +496,20 @@ internal sealed class PenumbraRules
             }
             if (chosen.Count == 0)
                 continue;
+            live.TryGetValue(pick.Group, out var have);
+            if (SameList(have, chosen))
+            {
+                saved.ChangedGroups.Add(pick.Group);
+                continue;
+            }
             var code = group.Kind == GroupType.Single
                 ? trySetModSetting.Invoke(collectionId, rule.ModDirectory, pick.Group, chosen[0], "")
                 : trySetModSettings.Invoke(collectionId, rule.ModDirectory, pick.Group, chosen, "");
             if (code is PenumbraApiEc.OptionGroupMissing or PenumbraApiEc.OptionMissing)
                 continue;
-            if (code is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
+            if (code == PenumbraApiEc.Success)
+                changed = true;
+            else if (code != PenumbraApiEc.NothingChanged)
             {
                 WarnOnce(null, "Penumbra did not set " + pick.Group + " (" + code + ")");
                 return false;
@@ -427,18 +519,26 @@ internal sealed class PenumbraRules
         return true;
     }
 
-    private bool RestoreChangedOptions(SavedMod saved)
+    private bool RestoreChangedOptions(SavedMod saved, Dictionary<string, List<string>> live, ref bool changed)
     {
-        foreach (var group in saved.ChangedGroups)
+        var groups = new List<string>(saved.ChangedGroups);
+        foreach (var group in groups)
         {
-            if (!RestoreGroup(saved, group))
+            live.TryGetValue(group, out var have);
+            saved.Options.TryGetValue(group, out var baseline);
+            if (SameList(have, baseline))
+            {
+                saved.ChangedGroups.Remove(group);
+                continue;
+            }
+            if (!RestoreGroup(saved, group, ref changed))
                 return false;
+            saved.ChangedGroups.Remove(group);
         }
-        saved.ChangedGroups.Clear();
         return true;
     }
 
-    private bool RestoreGroup(SavedMod saved, string group)
+    private bool RestoreGroup(SavedMod saved, string group, ref bool changed)
     {
         var previous = saved.Options.TryGetValue(group, out var list)
             ? (IReadOnlyList<string>)list
@@ -454,8 +554,13 @@ internal sealed class PenumbraRules
         var code = single && previous.Count > 0
             ? trySetModSetting.Invoke(saved.CollectionId, saved.Directory, group, previous[0], "")
             : trySetModSettings.Invoke(saved.CollectionId, saved.Directory, group, previous, "");
-        if (code is PenumbraApiEc.OptionGroupMissing or PenumbraApiEc.OptionMissing or PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
+        if (code is PenumbraApiEc.OptionGroupMissing or PenumbraApiEc.OptionMissing or PenumbraApiEc.NothingChanged)
             return true;
+        if (code == PenumbraApiEc.Success)
+        {
+            changed = true;
+            return true;
+        }
         WarnOnce(null, "Penumbra did not restore " + group + " (" + code + ")");
         return false;
     }
@@ -495,44 +600,90 @@ internal sealed class PenumbraRules
         return list;
     }
 
-    private bool RestoreCollection(int objectIndex)
+    private bool RestoreCollection(int objectIndex, ref bool changed)
     {
         if (!collectionSaved)
             return true;
+        var current = getCollectionForObject.Invoke(objectIndex);
+        if (!current.ObjectValid)
+            return false;
+        var already = collectionHadIndividual
+            ? current.IndividualSet && current.EffectiveCollection.Id == savedCollectionId
+            : !current.IndividualSet;
+        if (already)
+        {
+            collectionSaved = false;
+            return true;
+        }
         var (code, _) = collectionHadIndividual
             ? setCollectionForObject.Invoke(objectIndex, savedCollectionId, true, false)
             : setCollectionForObject.Invoke(objectIndex, null, false, true);
-        if (code is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
+        if (code == PenumbraApiEc.NothingChanged)
+        {
+            collectionSaved = false;
+            return true;
+        }
+        if (code != PenumbraApiEc.Success)
         {
             WarnOnce(null, "Penumbra did not restore the collection (" + code + ")");
             return false;
         }
+        changed = true;
         collectionSaved = false;
         Plugin.Logger.Debug("Penumbra restored the collection");
         return true;
     }
 
-    private bool RestoreOtherMods(string? keepId)
+    private bool RestoreOtherMods(string? keepKey, ref bool changed)
     {
         var keys = new List<string>(savedMods.Keys);
         foreach (var key in keys)
         {
-            if (keepId != null && key == keepId && savedMods.TryGetValue(key, out var saved) && RuleMatchesSaved(key, saved))
+            if (keepKey != null && key == keepKey)
                 continue;
-            if (!RestoreMod(key))
+            if (!RestoreMod(key, ref changed))
                 return false;
         }
         return true;
     }
 
-    private bool RestoreMod(string ruleId)
+    private bool RestoreMod(string key, ref bool changed)
     {
-        if (!savedMods.TryGetValue(ruleId, out var saved))
+        if (!savedMods.TryGetValue(key, out var saved))
             return true;
+        if (!TryReadMod(saved.CollectionId, saved.Directory, out var enabled, out var inherited, out var live, out var missing))
+        {
+            if (missing)
+            {
+                savedMods.Remove(key);
+                return true;
+            }
+            WarnOnce(null, "Penumbra did not read the mod");
+            return false;
+        }
+        var enabledMatches = enabled == saved.Enabled && (!saved.Inherited || inherited);
+        var optionsMatch = true;
+        foreach (var group in saved.ChangedGroups)
+        {
+            live.TryGetValue(group, out var have);
+            saved.Options.TryGetValue(group, out var baseline);
+            if (!SameList(have, baseline))
+            {
+                optionsMatch = false;
+                break;
+            }
+        }
+        if (enabledMatches && optionsMatch)
+        {
+            savedMods.Remove(key);
+            return true;
+        }
         if (saved.Inherited)
         {
             var code = tryInheritMod.Invoke(saved.CollectionId, saved.Directory, true, "");
-            if (code is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
+            if (code == PenumbraApiEc.Success)
+                changed = true;
+            else if (code != PenumbraApiEc.NothingChanged)
             {
                 WarnOnce(null, "Penumbra did not restore a mod (" + code + ")");
                 return false;
@@ -540,39 +691,113 @@ internal sealed class PenumbraRules
         }
         else
         {
-            var code = trySetMod.Invoke(saved.CollectionId, saved.Directory, saved.Enabled, "");
-            if (code is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
+            if (enabled != saved.Enabled)
             {
-                WarnOnce(null, "Penumbra did not restore a mod (" + code + ")");
-                return false;
+                var code = trySetMod.Invoke(saved.CollectionId, saved.Directory, saved.Enabled, "");
+                if (code == PenumbraApiEc.Success)
+                    changed = true;
+                else if (code != PenumbraApiEc.NothingChanged)
+                {
+                    WarnOnce(null, "Penumbra did not restore a mod (" + code + ")");
+                    return false;
+                }
             }
-            if (!RestoreChangedOptions(saved))
+            if (!RestoreChangedOptions(saved, live, ref changed))
                 return false;
         }
-        savedMods.Remove(ruleId);
+        savedMods.Remove(key);
         Plugin.Logger.Debug("Penumbra restored mod {Directory}", saved.Directory);
         return true;
     }
 
-    private bool RuleMatchesSaved(string ruleId, SavedMod saved)
+    private static string ModKey(Guid collectionId, string directory) => collectionId.ToString("N") + "|" + directory;
+
+    private bool TryModKey(PenumbraRule rule, out string key)
     {
-        var rules = plugin.Configuration.PenumbraRules;
-        if (rules == null)
+        key = "";
+        if (rule.Kind == PenumbraRuleKind.Collection || !TryCollection(rule.CollectionId, out var id) || string.IsNullOrEmpty(rule.ModDirectory))
             return false;
-        foreach (var rule in rules)
+        key = ModKey(id, rule.ModDirectory);
+        return true;
+    }
+
+    private bool TryReadMod(Guid collectionId, string directory, out bool enabled, out bool inherited, out Dictionary<string, List<string>> options, out bool missing)
+    {
+        enabled = false;
+        inherited = false;
+        options = new Dictionary<string, List<string>>();
+        missing = false;
+        var read = getCurrentModSettings.Invoke(collectionId, directory, "", false);
+        if (read.Item1 is PenumbraApiEc.ModMissing or PenumbraApiEc.CollectionMissing)
         {
-            if (rule != null && rule.Id == ruleId)
-                return SameTarget(rule, saved);
+            missing = true;
+            return false;
+        }
+        if (read.Item1 != PenumbraApiEc.Success || read.Item2 == null)
+            return false;
+        var settings = read.Item2.Value;
+        enabled = settings.Item1;
+        inherited = settings.Item4;
+        options = CopyOptions(settings.Item3);
+        return true;
+    }
+
+    private static bool ModStateMatches(PenumbraRule rule, SavedMod saved, bool enabled, Dictionary<string, List<string>> current)
+    {
+        if (enabled != (rule.Kind == PenumbraRuleKind.ModOn))
+            return false;
+        if (rule.Advanced && rule.Options != null)
+        {
+            foreach (var pick in rule.Options)
+            {
+                if (pick == null || string.IsNullOrEmpty(pick.Group) || pick.Options == null || pick.Options.Count == 0)
+                    continue;
+                current.TryGetValue(pick.Group, out var have);
+                if (!SameList(have, pick.Options))
+                    return false;
+            }
+        }
+        foreach (var group in saved.ChangedGroups)
+        {
+            if (rule.Advanced && WantsGroup(rule, group))
+                continue;
+            current.TryGetValue(group, out var have);
+            saved.Options.TryGetValue(group, out var baseline);
+            if (!SameList(have, baseline))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool WantsGroup(PenumbraRule rule, string group)
+    {
+        if (rule.Options == null)
+            return false;
+        foreach (var pick in rule.Options)
+        {
+            if (pick != null && pick.Group == group && pick.Options != null && pick.Options.Count > 0)
+                return true;
         }
         return false;
     }
 
-    private static bool SameTarget(PenumbraRule rule, SavedMod saved)
+    private static bool SameList(IReadOnlyList<string>? left, IReadOnlyList<string>? right)
     {
-        return rule.Kind != PenumbraRuleKind.Collection
-            && Guid.TryParse(rule.CollectionId, out var id)
-            && id == saved.CollectionId
-            && string.Equals(rule.ModDirectory, saved.Directory, StringComparison.Ordinal);
+        var leftCount = left?.Count ?? 0;
+        var rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+            return false;
+        var pending = new List<string>(rightCount);
+        if (right != null)
+            pending.AddRange(right);
+        for (var i = 0; i < leftCount; i++)
+        {
+            var index = pending.FindIndex(item => string.Equals(item, left![i], StringComparison.Ordinal));
+            if (index < 0)
+                return false;
+            pending.RemoveAt(index);
+        }
+        return true;
     }
 
     private int FirstMatch(float size)

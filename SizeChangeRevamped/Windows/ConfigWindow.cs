@@ -18,7 +18,10 @@ public class ConfigWindow : Window, IDisposable
     private bool showImport;
     private bool confirmRotate;
     private string addPair = "";
+    private string pairSearch = "";
+    private int pairSort;
     private string? confirmRemove;
+    private string? confirmRemoveGroup;
     private bool confirmDefaults = true;
     private readonly Dictionary<string, string> renameDrafts = new();
     public const float MINIMUM_SPEED = 0.00001f;
@@ -397,10 +400,11 @@ public class ConfigWindow : Window, IDisposable
         }
         ImGui.Text($"Chosen {info.Chosen:0.###}   Render base {info.RenderBase:0.###}   Written {info.LastWritten:0.###}");
         ImGui.Text($"Model scale {info.ModelScale:0.###}   Object scale {info.ObjectScale:0.###}");
-        ImGui.Text($"Height {info.Height:0.###}   Base {info.BaseHeight:0.###}   Written {info.LastHeight:0.###}   Nameplate Y {info.Nameplate:0.###}");
+        ImGui.Text($"Head rest {info.HeadRest:0.###}   Nameplate Y {info.Nameplate:0.###}   Extra {info.PlateExtra:0.###}   Plate height {info.PlateWorld:0.###}");
         ImGui.Text($"Owns object scale {info.OwnsActorScale}   Manages body {info.ManagesBody}   Outside wait {info.Outside}");
-        if (plugin.CameraFollow.TryDiagnostics(out var gameAim, out var targetAim, out var aimShift))
-            ImGui.Text($"Game aim {gameAim:0.###}   Our aim {targetAim:0.###}   Shift {aimShift:0.###}");
+        ImGui.Text($"Mode {info.Mode}   Hitbox {info.Hitbox:0.###}   Hitbox base {info.HitboxBase:0.###}");
+        if (plugin.CameraFollow.TryDiagnostics(out var gameAim, out var targetAim, out var camExtra))
+            ImGui.Text($"Pose {info.Pose:0.###}   Camera offset {info.CamOffset:0.###}   Our aim {targetAim:0.###}   Game aim {gameAim:0.###}   Extra {camExtra:0.###}");
         foreach (var line in plugin.ScaleEvents)
         {
             if (!string.IsNullOrEmpty(line))
@@ -1511,15 +1515,16 @@ public class ConfigWindow : Window, IDisposable
             ImGui.TextWrapped(plugin.Sync.LastError);
 
         DrawPairRequests();
+        DrawPairBar();
+        var pairs = plugin.Sync.PairsSnapshot();
+        DrawVisibleGroup(pairs);
+        DrawPairGroups(pairs);
 
         var owned = plugin.Sync.OwnedSnapshot();
         if (ImGui.CollapsingHeader("Characters on this account"))
             DrawOwned(owned);
         if (NeedsVerify(owned) && ImGui.CollapsingHeader("Verify this character"))
             DrawVerify(owned);
-        var pairs = plugin.Sync.PairsSnapshot();
-        if (ImGui.CollapsingHeader("Pairs (" + pairs.Length + ")###Pairs", ImGuiTreeNodeFlags.DefaultOpen))
-            DrawPairs(pairs);
         if (ImGui.CollapsingHeader("Account management"))
             DrawAccount();
     }
@@ -1613,7 +1618,7 @@ public class ConfigWindow : Window, IDisposable
         }
     }
 
-    private void DrawPairs(PairInfo[] pairs)
+    private void DrawPairBar()
     {
         ImGui.TextWrapped("Only people you pair with, who also pair with you, can see your scale.");
 
@@ -1634,26 +1639,234 @@ public class ConfigWindow : Window, IDisposable
             plugin.Sync.RequestAddPair(addPair);
             addPair = "";
         }
-
-        foreach (var row in pairs)
-            DrawPairRow(row);
+        ImGui.SameLine();
+        DrawPairFilter();
     }
 
-    private void DrawPairRow(PairInfo row)
+    private void DrawPairFilter()
+    {
+        var filtering = !string.IsNullOrWhiteSpace(pairSearch) || pairSort != 0;
+        if (filtering)
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.22f, 0.42f, 0.28f, 1f));
+        var open = ImGuiComponents.IconButton("pairfilter", FontAwesomeIcon.Filter);
+        if (filtering)
+            ImGui.PopStyleColor();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Sort and filter");
+        if (open)
+            ImGui.OpenPopup("##pairsort");
+        if (!ImGui.BeginPopup("##pairsort"))
+            return;
+        ImGui.SetNextItemWidth(180f);
+        ImGui.InputText("Search", ref pairSearch, 40);
+        if (ImGui.RadioButton("Name", pairSort == 0))
+            pairSort = 0;
+        if (ImGui.RadioButton("Status", pairSort == 1))
+            pairSort = 1;
+        ImGui.EndPopup();
+    }
+
+    private void DrawVisibleGroup(PairInfo[] pairs)
+    {
+        var linked = false;
+        foreach (var row in pairs)
+        {
+            if (row.CharId != 0)
+            {
+                linked = true;
+                break;
+            }
+        }
+        if (!linked)
+        {
+            DrawVisibleNames();
+            return;
+        }
+
+        var present = plugin.VisibleCharacterIds();
+        var shown = new List<(PairInfo Row, string Where)>();
+        foreach (var row in pairs)
+        {
+            if (row.CharId == 0)
+                continue;
+            var match = -1;
+            for (var i = 0; i < present.Length; i++)
+            {
+                if (present[i].CharId == row.CharId)
+                {
+                    match = i;
+                    break;
+                }
+            }
+            if (match < 0 || !VisibleMatches(row, present[match]))
+                continue;
+            var person = present[match];
+            var where = string.IsNullOrEmpty(person.World) ? person.Name : person.Name + " @ " + person.World;
+            shown.Add((row, where));
+        }
+        if (shown.Count == 0 && !string.IsNullOrWhiteSpace(pairSearch))
+            return;
+        shown.Sort((a, b) => ComparePairs(a.Row, b.Row));
+        if (!ImGui.CollapsingHeader("Visible", ImGuiTreeNodeFlags.DefaultOpen))
+            return;
+        if (shown.Count == 0)
+        {
+            ImGui.TextDisabled("None");
+            return;
+        }
+        ImGui.PushID("Visible");
+        foreach (var item in shown)
+            DrawPairRow(item.Row, false, !item.Row.Online || item.Row.PausedByThem, "Visible", item.Where);
+        ImGui.PopID();
+    }
+
+    private void DrawVisibleNames()
+    {
+        var people = plugin.VisibleSynced();
+        var shown = new List<VisibleSync>();
+        var searching = !string.IsNullOrWhiteSpace(pairSearch);
+        var query = pairSearch.Trim();
+        foreach (var person in people)
+        {
+            if (searching
+                && person.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0
+                && person.World.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+            shown.Add(person);
+        }
+        if (shown.Count == 0 && searching)
+            return;
+        shown.Sort((a, b) =>
+        {
+            var byName = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            return byName != 0 ? byName : string.Compare(a.World, b.World, StringComparison.OrdinalIgnoreCase);
+        });
+        if (!ImGui.CollapsingHeader("Visible", ImGuiTreeNodeFlags.DefaultOpen))
+            return;
+        if (shown.Count == 0)
+        {
+            ImGui.TextDisabled("None");
+            return;
+        }
+        ImGui.PushID("Visible");
+        foreach (var person in shown)
+        {
+            var where = string.IsNullOrEmpty(person.World) ? person.Name : person.Name + " @ " + person.World;
+            ImGui.TextColored(new Vector4(0.45f, 0.82f, 0.48f, 1f), where);
+            ImGui.SameLine();
+            ImGui.TextDisabled(person.Scale.ToString("0.00"));
+        }
+        ImGui.PopID();
+    }
+
+    private bool VisibleMatches(PairInfo row, VisibleCharacter person)
+    {
+        if (string.IsNullOrWhiteSpace(pairSearch))
+            return true;
+        if (PairMatches(row))
+            return true;
+        var query = pairSearch.Trim();
+        return person.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || person.World.Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void DrawPairGroups(PairInfo[] pairs)
+    {
+        var online = new List<PairInfo>();
+        var offline = new List<PairInfo>();
+        var waiting = new List<PairInfo>();
+        foreach (var row in pairs)
+        {
+            if (!PairMatches(row))
+                continue;
+            if (!row.Mutual)
+                waiting.Add(row);
+            else if (row.Online && !row.PausedByThem)
+                online.Add(row);
+            else
+                offline.Add(row);
+        }
+        online.Sort(ComparePairs);
+        offline.Sort(ComparePairs);
+        waiting.Sort(ComparePairs);
+        DrawPairGroup("Online / Paused by you", online, false, false, true);
+        DrawPairGroup("Offline / Paused by other", offline, false, true, false);
+        if (waiting.Count > 0)
+            DrawPairGroup("Waiting", waiting, true, false, true);
+    }
+
+    private void DrawPairGroup(string title, List<PairInfo> rows, bool waiting, bool dim, bool open)
+    {
+        if (rows.Count == 0 && !string.IsNullOrWhiteSpace(pairSearch))
+            return;
+        var flags = open ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None;
+        if (!ImGui.CollapsingHeader(title, flags))
+            return;
+        if (rows.Count == 0)
+        {
+            ImGui.TextDisabled("None");
+            return;
+        }
+        ImGui.PushID(title);
+        foreach (var row in rows)
+            DrawPairRow(row, waiting, dim, title);
+        ImGui.PopID();
+    }
+
+    private bool PairMatches(PairInfo row)
+    {
+        if (string.IsNullOrWhiteSpace(pairSearch))
+            return true;
+        var query = pairSearch.Trim();
+        if (row.Code.Contains(query, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return configuration.PairNotes != null
+            && configuration.PairNotes.TryGetValue(row.Code, out var saved)
+            && saved.Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private int ComparePairs(PairInfo a, PairInfo b)
+    {
+        if (pairSort == 1)
+        {
+            var byOnline = b.Online.CompareTo(a.Online);
+            if (byOnline != 0)
+                return byOnline;
+        }
+        return string.Compare(PairName(a), PairName(b), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string PairName(PairInfo row)
+    {
+        if (configuration.PairNotes != null && configuration.PairNotes.TryGetValue(row.Code, out var saved) && !string.IsNullOrWhiteSpace(saved))
+            return saved.Trim();
+        return row.Code;
+    }
+
+    private void DrawPairRow(PairInfo row, bool waiting, bool dim, string group, string? nearby = null)
     {
         var note = configuration.PairNotes != null && configuration.PairNotes.TryGetValue(row.Code, out var saved) ? saved : "";
         var label = string.IsNullOrWhiteSpace(note) ? row.Code : note.Trim() + " (" + row.Code + ")";
         var nameSize = ImGui.CalcTextSize(label);
         var namePos = ImGui.GetCursorScreenPos();
         var nameHovered = ImGui.IsMouseHoveringRect(namePos, namePos + nameSize);
+        var tinted = true;
         if (nameHovered)
             ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.72f, 1f, 1f));
+        else if (waiting)
+            tinted = false;
+        else if (dim)
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.55f, 0.55f, 0.55f, 1f));
+        else if (row.PausedByMe)
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.95f, 0.72f, 0.28f, 1f));
+        else
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.82f, 0.48f, 1f));
         ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0f, 0f, 0f, 0f));
         ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0f, 0f, 0f, 0f));
         ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0f, 0f, 0f, 0f));
         var clicked = ImGui.Selectable(label + "##pairname" + row.Code, false, ImGuiSelectableFlags.None, new Vector2(nameSize.X, 0f));
         ImGui.PopStyleColor(3);
-        if (nameHovered)
+        if (tinted)
             ImGui.PopStyleColor();
         if (clicked)
         {
@@ -1681,25 +1894,39 @@ public class ConfigWindow : Window, IDisposable
         {
             renameDrafts.Remove(row.Code);
         }
+        if (!string.IsNullOrEmpty(nearby))
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled(nearby);
+        }
+        if (waiting)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled("Waiting");
+        }
         ImGui.SameLine();
-        ImGui.TextDisabled(!row.Mutual ? "Waiting" : row.Online ? "Online" : "Offline");
-        ImGui.SameLine();
-        ImGui.TextDisabled(row.PausedByMe || row.PausedByThem ? "Paused" : "Unpaused");
+        var pauseIcon = row.PausedByMe ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
+        if (ImGuiComponents.IconButton("pause-" + row.Code, pauseIcon))
+            plugin.Sync.RequestPause(row.Code, !row.PausedByMe);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(row.PausedByMe ? "Resume" : "Pause");
         ImGui.SameLine();
         if (ImGuiComponents.IconButton(row.Code, FontAwesomeIcon.Cog))
             ImGui.OpenPopup("gear##" + row.Code);
         if (ImGui.BeginPopup("gear##" + row.Code))
         {
-            if (ImGui.Selectable(row.PausedByMe ? "Resume" : "Pause"))
-                plugin.Sync.RequestPause(row.Code, !row.PausedByMe);
             ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.95f, 0.45f, 0.42f, 1f));
             if (ImGui.Selectable("Remove##" + row.Code))
+            {
                 confirmRemove = row.Code;
+                confirmRemoveGroup = group;
+            }
             ImGui.PopStyleColor();
             ImGui.EndPopup();
         }
 
-        if (confirmRemove == row.Code)
+        var removing = confirmRemove == row.Code && confirmRemoveGroup == group;
+        if (removing)
             ImGui.OpenPopup("Remove pair##" + row.Code);
         var modal = true;
         if (ImGui.BeginPopupModal("Remove pair##" + row.Code, ref modal, ImGuiWindowFlags.AlwaysAutoResize))
@@ -1709,19 +1936,22 @@ public class ConfigWindow : Window, IDisposable
             {
                 plugin.Sync.RequestRemovePair(row.Code);
                 confirmRemove = null;
+                confirmRemoveGroup = null;
                 ImGui.CloseCurrentPopup();
             }
             ImGui.SameLine();
             if (ImGui.Button("Cancel##" + row.Code))
             {
                 confirmRemove = null;
+                confirmRemoveGroup = null;
                 ImGui.CloseCurrentPopup();
             }
             ImGui.EndPopup();
         }
-        else if (confirmRemove == row.Code && !modal)
+        else if (removing && !modal)
         {
             confirmRemove = null;
+            confirmRemoveGroup = null;
         }
     }
 
