@@ -251,6 +251,8 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Spacing();
         DrawSizeTheft();
         ImGui.Spacing();
+        DrawCeilingFit();
+        ImGui.Spacing();
 
         var enable = configuration.Enable;
         var alterAnyone = configuration.AlterAnyone;
@@ -359,6 +361,10 @@ public class ConfigWindow : Window, IDisposable
         configuration.XpPercentPerLevel = 10f;
         configuration.QuestPercentEnabled = true;
         configuration.QuestPercent = 2f;
+        configuration.CeilingFit = false;
+        configuration.CeilingFitRoom = 5f;
+        configuration.CeilingFitShrink = 0.4f;
+        configuration.CeilingFitGrow = 0.5f;
         configuration.CameraFollow = false;
         configuration.CameraMaxZoomScale = 10f;
         configuration.CameraHeightOffset = 0f;
@@ -403,6 +409,8 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Text($"Head rest {info.HeadRest:0.###}   Nameplate Y {info.Nameplate:0.###}   Extra {info.PlateExtra:0.###}   Plate height {info.PlateWorld:0.###}");
         ImGui.Text($"Owns object scale {info.OwnsActorScale}   Manages body {info.ManagesBody}   Outside wait {info.Outside}");
         ImGui.Text($"Mode {info.Mode}   Hitbox {info.Hitbox:0.###}   Hitbox base {info.HitboxBase:0.###}");
+        ImGui.Text($"Racial scale {info.Racial:0.###}   Skeleton scale {info.SkeletonScale:0.###}   Buff size {info.GameSize:0.###}");
+        ImGui.Text($"Ceiling fit {plugin.Fit.Active}   Ceiling {(plugin.Fit.Clearance > 0f ? plugin.Fit.Clearance.ToString("0.###") : "clear")}");
         if (plugin.CameraFollow.TryDiagnostics(out var gameAim, out var targetAim, out var camExtra))
             ImGui.Text($"Pose {info.Pose:0.###}   Camera offset {info.CamOffset:0.###}   Our aim {targetAim:0.###}   Game aim {gameAim:0.###}   Extra {camExtra:0.###}");
         foreach (var line in plugin.ScaleEvents)
@@ -641,6 +649,45 @@ public class ConfigWindow : Window, IDisposable
             }
         }
 
+        ImGui.EndDisabled();
+        ImGui.TreePop();
+    }
+
+    private void DrawCeilingFit()
+    {
+        var enabled = configuration.CeilingFit;
+        if (ToggleSection("ceilingFit", "Ceiling Fit", null, ref enabled, out var open, "Shrink to fit under low ceilings, then return to your true size once there is room."))
+        {
+            configuration.CeilingFit = enabled;
+            configuration.Save();
+        }
+        if (!open)
+            return;
+
+        ImGui.BeginDisabled(!enabled);
+        var room = configuration.CeilingFitRoom;
+        if (ImGui.SliderFloat("Head room (%)", ref room, 0f, 50f, "%.0f"))
+        {
+            configuration.CeilingFitRoom = Math.Clamp(room, 0f, 50f);
+            configuration.Save();
+        }
+        Tip("Space to leave between your head and the ceiling.");
+        var shrink = configuration.CeilingFitShrink;
+        if (ImGui.SliderFloat("Shrink time (seconds)", ref shrink, 0.05f, 3f, "%.2f"))
+        {
+            configuration.CeilingFitShrink = Math.Clamp(shrink, 0.05f, 3f);
+            configuration.Save();
+        }
+        Tip("How long it takes to shrink down to fit.");
+        var grow = configuration.CeilingFitGrow;
+        if (ImGui.SliderFloat("Grow back (seconds)", ref grow, 0.05f, 5f, "%.2f"))
+        {
+            configuration.CeilingFitGrow = Math.Clamp(grow, 0.05f, 5f);
+            configuration.Save();
+        }
+        Tip("How long it takes to return to your true size once there is room.");
+        if (plugin.Fit.Active)
+            ImGui.TextDisabled($"Fitted. Your true size is {plugin.Director.Current:0.##}.");
         ImGui.EndDisabled();
         ImGui.TreePop();
     }

@@ -60,6 +60,11 @@ public class Configuration : IPluginConfiguration
     public bool QuestPercentEnabled { get; set; } = true;
     public float QuestPercent { get; set; } = 2f;
 
+    public bool CeilingFit { get; set; } = false;
+    public float CeilingFitRoom { get; set; } = 5f;
+    public float CeilingFitShrink { get; set; } = 0.4f;
+    public float CeilingFitGrow { get; set; } = 0.5f;
+
     public bool CameraFollow { get; set; } = false;
     public float CameraMaxZoomScale { get; set; } = 10f;
     public float CameraHeightOffset { get; set; } = 0f;
@@ -119,6 +124,9 @@ public class Configuration : IPluginConfiguration
         DutyRewardPercent = Math.Clamp(DutyRewardPercent, 0f, 100f);
         XpPercentPerLevel = Math.Clamp(XpPercentPerLevel, 0f, 100f);
         QuestPercent = Math.Clamp(QuestPercent, 0f, 100f);
+        CeilingFitRoom = Math.Clamp(CeilingFitRoom, 0f, 50f);
+        CeilingFitShrink = Math.Clamp(CeilingFitShrink, 0.05f, 3f);
+        CeilingFitGrow = Math.Clamp(CeilingFitGrow, 0.05f, 5f);
         CameraMaxZoomScale = Math.Clamp(CameraMaxZoomScale, 1f, 50f);
         CameraHeightOffset = Math.Clamp(CameraHeightOffset, -5f, 5f);
         AnimationSpeedPast = Math.Clamp(AnimationSpeedPast, 0.01f, 100f);

@@ -6,6 +6,14 @@ public static class Changelog
 
     public static readonly Entry[] Entries =
     [
+        new("2.0.10.0",
+        [
+            "(New) Ceiling Fit gimmick, shrink to fit under low ceilings and grow back when there is room. Off by default",
+            "(Experimental) In-game size buffs now add to your size instead of fighting it",
+            "Nameplates and camera now account for racial scale edits",
+            "Players who are not synced with you are left at their normal size and nameplate",
+            "Bosses are detected by the game's own ranking, so summons and FATE enemies no longer count",
+        ]),
         new("2.0.9.1",
         [
             "Sync tab reorganized into Visible, Online / Paused by you, and Offline / Paused by other, with a search and sort button",

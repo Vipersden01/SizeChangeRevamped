@@ -42,11 +42,15 @@ internal struct ScaleDiagnostics
     public bool OwnsActorScale;
     public bool ManagesBody;
     public bool Outside;
+    public float Racial;
+    public float SkeletonScale;
+    public float GameSize;
 }
 
 struct SCCharacterState {
     public float BaseScale;
     public float LastWritten;
+    public float TrueScale;
     public float LastHealthFactor;
     public float LastObserved;
     public bool HasWritten;
@@ -72,6 +76,7 @@ struct SCCharacterState {
     public CharacterModes PoseMode;
     public nint SyncDraw;
     public long SyncHoldUntil;
+    public float Racial;
 }
 
 public readonly record struct VisibleSync(string Name, string World, float Scale);
@@ -106,7 +111,8 @@ public sealed class Plugin : IDalamudPlugin
     private const string Parameter_Enable = "enable";
     private const string Parameter_Disable = "disable";
     private const float ScaleEpsilon = 0.0001f;
-    private const float NameplateRatio = 0.99f;
+    // Fallback only, until the game's own plate has been read. Measured at size 1: plate 1.379, head rest 1.434, racial 0.82.
+    private const float NameplateRatio = 1.173f;
     private const long HeadRetryMs = 100;
     private const long OutsideSettleMs = 500;
     private const long SyncSettleMs = 1000;
@@ -126,6 +132,8 @@ public sealed class Plugin : IDalamudPlugin
     internal SizeTheft Theft { get; private set; } = null!;
     internal QuestXp QuestXp { get; private set; } = null!;
     internal CameraFollow CameraFollow { get; private set; } = null!;
+    internal CeilingFit Fit { get; private set; } = null!;
+    internal GameScale GameSize { get; private set; } = null!;
     private TheftPromptWindow TheftPrompt { get; init; } = null!;
 
     public readonly WindowSystem WindowSystem = new("Size Change Revamped");
@@ -161,6 +169,8 @@ public sealed class Plugin : IDalamudPlugin
         Theft = new SizeTheft(this);
         QuestXp = new QuestXp(this);
         CameraFollow = new CameraFollow(this);
+        Fit = new CeilingFit(this);
+        GameSize = new GameScale(this);
         OpenSync();
 
         Framework.Update += OnFrameworkUpdate;
@@ -236,6 +246,8 @@ public sealed class Plugin : IDalamudPlugin
         Macros.Clear();
         SizeMacros.Reset();
         QuestXp.Reset();
+        ReleaseFit();
+        GameSize.Reset();
         CameraFollow.Restore();
         RestoreLocalBody();
         RestoreHitboxes();
@@ -329,6 +341,8 @@ public sealed class Plugin : IDalamudPlugin
         PenumbraRules.Restore();
         Macros.Clear();
         SizeMacros.Reset();
+        ReleaseFit();
+        GameSize.Dispose();
         CameraFollow.Dispose();
         RestoreLocalBody();
         RestoreHitboxes();
@@ -524,8 +538,27 @@ public sealed class Plugin : IDalamudPlugin
         var id = ((Character*)player.Address)->ContentId;
         if (!ContentIdToCharacterScaleMap.TryGetValue(id, out var state) || !state.HasWritten)
             return false;
-        scale = state.LastWritten;
+        // Size rules follow the true size, not a ceiling fit or an in-game size buff.
+        scale = state.TrueScale > ScaleEpsilon ? state.TrueScale : state.LastWritten;
         return true;
+    }
+
+    // Puts the true size back on the model, so the next load does not read a fitted or buffed size as the real one.
+    private unsafe void ReleaseFit()
+    {
+        var fitted = Fit.Active;
+        Fit.Reset();
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return;
+        var actor = (Character*)player.Address;
+        if (!fitted && GameSize.ValueOf(actor) == 1f)
+            return;
+        var draw = (CharacterBase*)actor->DrawObject;
+        if (draw == null || !ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var state) || state.TrueScale <= ScaleEpsilon)
+            return;
+        WriteScale(actor, draw, ref state, state.TrueScale, state.LastHealthFactor, AnimateScale(true, state.BaseScale), true);
+        ContentIdToCharacterScaleMap[actor->ContentId] = state;
     }
 
     public unsafe VisibleSync[] VisibleSynced()
@@ -694,6 +727,8 @@ public sealed class Plugin : IDalamudPlugin
                     Logger.Debug("Zone change to {Territory} instance {Instance}", currentTerritoryType, currentInstance);
                 lastTerritoryType = currentTerritoryType;
                 lastInstance = currentInstance;
+                Fit.Reset();
+                GameSize.Reset();
                 ContentIdToCharacterScaleMap.TryGetValue(actorContentId, out var charState);
                 charState.HasWritten = false;
                 charState.Outside = false;
@@ -725,6 +760,7 @@ public sealed class Plugin : IDalamudPlugin
             }
         }
 
+        GameSize.Prune();
         var visible = ContentIdToCharacterScaleMap.TryGetValue(localId, out var localState) && localState.HasWritten ? localState.LastWritten : 1f;
         CameraFollow.Tick(visible, PoseFactor(localState));
         if (!heightCleaned)
@@ -793,9 +829,23 @@ public sealed class Plugin : IDalamudPlugin
 
         float observed = draw->Scale.Y;
         ContentIdToCharacterScaleMap.TryGetValue(actor->ContentId, out var charState);
+        // Unsynced players with Alter Anyone off are left exactly as the game drew them.
+        if (!isLocalPlayer && !charState.Syncing && !Configuration.AlterAnyone)
+        {
+            if (charState.HasWritten || charState.OwnsActorScale || charState.ManagesBody)
+            {
+                GameSize.Forget(actor);
+                ReleaseRemote(actor, draw, ref charState);
+                ContentIdToCharacterScaleMap.Remove(actor->ContentId);
+            }
+            return;
+        }
         if (isLocalPlayer && ClientState.IsPvP)
         {
+            Fit.Reset();
+            GameSize.Forget(actor);
             var normal = charState.HasWritten ? float.Lerp(charState.LastWritten, 1f, Configuration.Speed) : 1f;
+            charState.TrueScale = normal;
             WriteScale(actor, draw, ref charState, normal, 1f, AnimateScale(true, charState.BaseScale), true);
             ContentIdToCharacterScaleMap[actor->ContentId] = charState;
             return;
@@ -841,7 +891,11 @@ public sealed class Plugin : IDalamudPlugin
                 var alpha = 1f - MathF.Exp(-(float)delta / 0.08f);
                 synced = float.Lerp(charState.LastWritten, syncedTarget, alpha);
             }
-            WriteScale(actor, draw, ref charState, synced, 1f, AnimateScale(false, charState.BaseScale), false);
+            charState.TrueScale = synced;
+            // Their synced size already includes any buff. Watching them only stops the game's own pull.
+            var animateSynced = AnimateScale(false, charState.BaseScale);
+            GameSize.Track(actor, false, !animateSynced);
+            WriteScale(actor, draw, ref charState, synced, 1f, animateSynced, false);
             ContentIdToCharacterScaleMap[actor->ContentId] = charState;
             return;
         }
@@ -859,8 +913,17 @@ public sealed class Plugin : IDalamudPlugin
         }
         else if (charState.HasWritten && MathF.Abs(observed - charState.LastWritten) > ScaleEpsilon && MathF.Abs(observed - actor->Scale) <= ScaleEpsilon)
         {
-            if (isLocalPlayer)
-                NoteScaleEvent("Game reapplied " + observed.ToString("0.###") + ", kept " + charState.LastWritten.ToString("0.###") + ((nint)draw != charState.LastDraw ? " (new model)" : ""));
+            if ((nint)draw != charState.LastDraw)
+            {
+                if (charState.OwnsActorScale && MathF.Abs(actor->Scale - 1f) <= ScaleEpsilon)
+                    GameSize.ModelReset(actor);
+                if (isLocalPlayer)
+                    NoteScaleEvent("Game reapplied " + observed.ToString("0.###") + ", kept " + charState.LastWritten.ToString("0.###") + " (new model)");
+            }
+            else if (isLocalPlayer)
+            {
+                GameSize.Missed(observed, charState.LastWritten, StatusIds(actor));
+            }
             charState.Outside = false;
             charState.OutsideStableSince = 0;
         }
@@ -873,6 +936,7 @@ public sealed class Plugin : IDalamudPlugin
             }
             var factor = charState.LastHealthFactor < 0.01f ? 1f : charState.LastHealthFactor;
             charState.BaseScale = observed / factor;
+            charState.TrueScale = observed;
             charState.Outside = false;
             charState.OutsideStableSince = 0;
             if (isLocalPlayer && hasChosenScale)
@@ -899,8 +963,29 @@ public sealed class Plugin : IDalamudPlugin
         float target = charState.BaseScale * healthFactor;
         if (isLocalPlayer && Configuration.SizeLimitEnabled)
             target = Director.Clamp(target);
-        float scale = charState.HasWritten ? float.Lerp(charState.LastWritten, target, Configuration.Speed) : target;
-        WriteScale(actor, draw, ref charState, scale, healthFactor, AnimateScale(isLocalPlayer, charState.BaseScale), isLocalPlayer);
+        // The true size moves on its own. An in-game size buff and then the ceiling fit only change what is drawn.
+        float previous = charState.TrueScale > ScaleEpsilon ? charState.TrueScale : charState.LastWritten;
+        float scale = charState.HasWritten ? float.Lerp(previous, target, Configuration.Speed) : target;
+        charState.TrueScale = scale;
+        var animate = AnimateScale(isLocalPlayer, charState.BaseScale);
+        var gameSize = GameSize.Track(actor, isLocalPlayer, !animate || (isLocalPlayer && Configuration.CameraFollow));
+        if (gameSize != 1f)
+        {
+            scale *= gameSize;
+            if (isLocalPlayer)
+                scale = Director.Clamp(scale);
+        }
+        if (isLocalPlayer)
+        {
+            scale = Fit.Apply(actor->Position, scale, charState.HeadRest * RacialScale.Read(draw) * PoseFactor(charState), delta);
+            if (Fit.Active && !hasChosenScale)
+            {
+                // Pin the true size, so a zone change cannot read the fitted model back as the real one.
+                hasChosenScale = true;
+                chosenScale = charState.BaseScale;
+            }
+        }
+        WriteScale(actor, draw, ref charState, scale, healthFactor, animate, isLocalPlayer);
         ContentIdToCharacterScaleMap[actor->ContentId] = charState;
         if (isLocalPlayer)
             localScale = charState.BaseScale;
@@ -980,12 +1065,15 @@ public sealed class Plugin : IDalamudPlugin
         info.OwnsActorScale = state.OwnsActorScale;
         info.ManagesBody = state.ManagesBody;
         info.Outside = state.Outside;
+        info.Racial = RacialScale.Read(draw);
+        info.SkeletonScale = RacialScale.Skeleton(draw);
+        info.GameSize = GameSize.ValueOf(actor);
         return true;
     }
 
 #if DEBUG
-    private readonly float[] diagLogged = new float[14];
-    private readonly float[] diagValues = new float[14];
+    private readonly float[] diagLogged = new float[17];
+    private readonly float[] diagValues = new float[17];
     private bool diagManages;
     private CharacterModes diagMode;
     private long diagNextAt;
@@ -1010,6 +1098,9 @@ public sealed class Plugin : IDalamudPlugin
         diagValues[11] = info.Pose;
         diagValues[12] = info.Hitbox;
         diagValues[13] = info.HitboxBase;
+        diagValues[14] = info.Racial;
+        diagValues[15] = info.SkeletonScale;
+        diagValues[16] = info.GameSize;
 
         var changed = info.ManagesBody != diagManages || info.Mode != diagMode;
         for (var i = 0; i < diagValues.Length && !changed; i++)
@@ -1026,10 +1117,10 @@ public sealed class Plugin : IDalamudPlugin
         diagMode = info.Mode;
         diagNextAt = now + 1000;
         Logger.Information(
-            "Diag chosen={0:0.###} written={1:0.###} model={2:0.###} object={3:0.###} plate={4:0.###} plateExtra={5:0.###} plateWorld={6:0.###} manages={7} head={8:0.###} pose={9:0.###} camOffset={10:0.###} gameAim={11:0.###} ourAim={12:0.###} camExtra={13:0.###} mode={14} hitbox={15:0.###} hitboxBase={16:0.###}",
+            "Diag chosen={0:0.###} written={1:0.###} model={2:0.###} object={3:0.###} plate={4:0.###} plateExtra={5:0.###} plateWorld={6:0.###} manages={7} head={8:0.###} pose={9:0.###} camOffset={10:0.###} gameAim={11:0.###} ourAim={12:0.###} camExtra={13:0.###} mode={14} hitbox={15:0.###} hitboxBase={16:0.###} racial={17:0.###} skeleton={18:0.###} buff={19:0.###}",
             info.Chosen, info.LastWritten, info.ModelScale, info.ObjectScale, info.Nameplate, info.PlateExtra,
             info.PlateWorld, info.ManagesBody, info.HeadRest, info.Pose, info.CamOffset, gameAim, ourAim, camExtra,
-            info.Mode, info.Hitbox, info.HitboxBase);
+            info.Mode, info.Hitbox, info.HitboxBase, info.Racial, info.SkeletonScale, info.GameSize);
     }
 #endif
 
@@ -1044,9 +1135,10 @@ public sealed class Plugin : IDalamudPlugin
         heightCleaned = true;
         var actor = (Character*)player.Address;
         var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
-        if (actor->Height <= headRest * 1.5f * objectScale)
+        var head = headRest * RacialScale.Read((CharacterBase*)actor->DrawObject);
+        if (actor->Height <= head * 1.5f * objectScale)
             return;
-        var height = headRest * 0.97f * objectScale;
+        var height = head * 0.97f * objectScale;
         NoteScaleEvent("Reset leftover height " + actor->Height.ToString("0.###") + " -> " + height.ToString("0.###"));
         actor->Height = height;
     }
@@ -1062,6 +1154,8 @@ public sealed class Plugin : IDalamudPlugin
         var objectScale = actor->Scale > ScaleEpsilon ? actor->Scale : 1f;
         var draw = (CharacterBase*)actor->DrawObject;
         var modelScale = draw != null && draw->Scale.Y > ScaleEpsilon ? draw->Scale.Y : objectScale;
+        if (draw != null)
+            state.Racial = RacialScale.Read(draw);
         if (NameplateBase(state) > ScaleEpsilon)
         {
             var released = NativePlate(state, objectScale, modelScale);
@@ -1070,6 +1164,27 @@ public sealed class Plugin : IDalamudPlugin
         }
         state.ManagesBody = false;
         ContentIdToCharacterScaleMap[actor->ContentId] = state;
+    }
+
+    // Puts back a player we had scaled: normal size, their own hitbox, and the game's nameplate for this stance.
+    private unsafe void ReleaseRemote(Character* actor, CharacterBase* draw, ref SCCharacterState state)
+    {
+        draw->Scale = new Vector3(1f, 1f, 1f);
+        actor->Scale = 1f;
+        state.OwnsActorScale = false;
+        if (state.BaseHitbox > ScaleEpsilon && MathF.Abs(actor->HitboxRadius - state.LastHitbox) <= ScaleEpsilon)
+            actor->HitboxRadius = state.BaseHitbox;
+        if (state.ManagesBody)
+        {
+            state.Racial = RacialScale.Read(draw);
+            if (NameplateBase(state) > ScaleEpsilon)
+            {
+                var released = NativePlate(state, 1f, 1f);
+                actor->NameplateOffset.Y = released;
+                actor->NameplateOffsetTarget.Y = released;
+            }
+            state.ManagesBody = false;
+        }
     }
 
     private unsafe void RestoreHitboxes()
@@ -1131,6 +1246,7 @@ public sealed class Plugin : IDalamudPlugin
         charState.LastHealthFactor = healthFactor;
         charState.HasWritten = true;
         charState.LastDraw = (nint)draw;
+        charState.Racial = RacialScale.Read(draw);
         HeadRestOf(draw, ref charState);
         ScaleBody(actor, ref charState, scale, priorObjectScale, priorModelScale, !animateScale || (isLocal && Configuration.CameraFollow), isLocal);
     }
@@ -1178,17 +1294,24 @@ public sealed class Plugin : IDalamudPlugin
         return state.HeadRest;
     }
 
+    // Standing plate height per unit of plugin scale. The head rest is the unscaled skeleton, so the racial scale multiplies it.
+    private static float Standing(in SCCharacterState state)
+        => state.HeadRest * RacialOf(state) * NameplateRatio;
+
+    private static float RacialOf(in SCCharacterState state)
+        => state.Racial > ScaleEpsilon ? state.Racial : 1f;
+
     // Plate height per unit of scale for the current stance, as last resolved by ScaleBody.
     private static float NameplateBase(in SCCharacterState state)
     {
         if (state.PoseBase > ScaleEpsilon)
             return state.PoseBase;
-        return state.HeadRest > ScaleEpsilon ? state.HeadRest * NameplateRatio : state.BaseNameplate;
+        return state.HeadRest > ScaleEpsilon ? Standing(state) : state.BaseNameplate;
     }
 
     // The small part of the game's plate offset that follows the model scale instead of the object scale.
     private static float PlatePadOf(in SCCharacterState state)
-        => state.PlatePad > ScaleEpsilon ? state.PlatePad : state.HeadRest * NameplateRatio * 0.03f;
+        => state.PlatePad > ScaleEpsilon ? state.PlatePad : Standing(state) * 0.03f;
 
     // The value the game itself would hold for this stance at these scales.
     private static float NativePlate(in SCCharacterState state, float objectScale, float modelScale)
@@ -1199,7 +1322,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private static float PoseFactor(in SCCharacterState state)
     {
-        var standing = state.HeadRest * NameplateRatio;
+        var standing = Standing(state);
         if (!state.ManagesBody || standing <= ScaleEpsilon || state.PoseBase <= ScaleEpsilon)
             return 1f;
         return Math.Clamp(state.PoseBase / standing, 0.2f, 3f);
@@ -1231,7 +1354,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 #endif
 
-        var standing = charState.HeadRest * NameplateRatio;
+        var standing = Standing(charState);
         var mode = actor->Mode;
         var normal = mode is CharacterModes.Normal or CharacterModes.None;
         var modeSteady = mode == charState.PoseMode;
@@ -1261,16 +1384,14 @@ public sealed class Plugin : IDalamudPlugin
         }
         charState.ManagesBody = true;
 
-        // Standing always uses the skeleton, so a redraw cannot move it. Other stances follow the game's value
-        // only once the new model and its stance have held still. Until then the pose already in use stays.
+        // The game's plate already includes the racial scale, so every stance uses it once it has been read
+        // and the new model and stance have held still. The skeleton is only the fallback until then.
         if (poseSettled || charState.PoseBase <= ScaleEpsilon)
         {
-            if (standing <= ScaleEpsilon)
+            if (charState.BaseNameplate > ScaleEpsilon)
                 charState.PoseBase = charState.BaseNameplate;
-            else if (normal || charState.BaseNameplate <= ScaleEpsilon)
+            else if (standing > ScaleEpsilon)
                 charState.PoseBase = standing;
-            else
-                charState.PoseBase = charState.BaseNameplate;
         }
         if (gameWrote && isLocal)
             NoteGamePlate(nameplate, priorObjectScale, priorModelScale, mode, charState.PoseBase);
@@ -1299,7 +1420,7 @@ public sealed class Plugin : IDalamudPlugin
         return Math.Clamp(hpRatio, Configuration.MinScaleMultiplier, float.PositiveInfinity);
     }
 
-    private static unsafe string StatusIds(Character* actor)
+    internal static unsafe string StatusIds(Character* actor)
     {
         var manager = actor->GetStatusManager();
         if (manager == null) return "";

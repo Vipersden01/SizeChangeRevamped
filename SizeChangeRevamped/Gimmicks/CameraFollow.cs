@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using CharacterBase = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase;
 
@@ -22,6 +23,7 @@ internal sealed unsafe class CameraFollow : IDisposable
     private float writtenMin;
     private float writtenMax;
     private float lastScale = 1f;
+    private float lastZoomScale = 1f;
     private const float AimRatio = 0.77f;
     private const long HeadRetryMs = 100;
     private nint headDraw;
@@ -67,6 +69,7 @@ internal sealed unsafe class CameraFollow : IDisposable
         if (Paused(camera) && !ModelMissing())
         {
             lastScale = scale;
+            lastZoomScale = scale;
             heightScale = 0f;
             pose = poseFactor;
             poseAt = 0;
@@ -81,33 +84,37 @@ internal sealed unsafe class CameraFollow : IDisposable
             pose += (poseFactor - pose) * Blend(now - poseAt, PoseSmoothSeconds);
         poseAt = now;
 
+        // Zoom follows the racial edit as well as the plugin size. The aim keeps its own lastScale.
+        var zoomScale = scale * LocalEdit();
         if (!active)
         {
             baseMin = camera->MinDistance;
             baseMax = camera->MaxDistance;
             lastScale = scale;
+            lastZoomScale = zoomScale;
             active = true;
         }
         else if (MathF.Abs(camera->MaxDistance - writtenMax) > Epsilon || MathF.Abs(camera->MinDistance - writtenMin) > Epsilon)
         {
-            baseMin = camera->MinDistance / MinFactor(lastScale, configuration);
-            baseMax = camera->MaxDistance / MaxFactor(lastScale, configuration);
+            baseMin = camera->MinDistance / MinFactor(lastZoomScale, configuration);
+            baseMax = camera->MaxDistance / MaxFactor(lastZoomScale, configuration);
         }
 
-        writtenMin = baseMin * MinFactor(scale, configuration);
-        writtenMax = baseMax * MaxFactor(scale, configuration);
+        writtenMin = baseMin * MinFactor(zoomScale, configuration);
+        writtenMax = baseMax * MaxFactor(zoomScale, configuration);
         camera->MinDistance = writtenMin;
         camera->MaxDistance = writtenMax;
 
-        if (MathF.Abs(scale - lastScale) > Epsilon && lastScale > Epsilon)
+        if (MathF.Abs(zoomScale - lastZoomScale) > Epsilon && lastZoomScale > Epsilon)
         {
-            var ratio = scale / lastScale;
+            var ratio = zoomScale / lastZoomScale;
             camera->Distance = Math.Clamp(camera->Distance * ratio, writtenMin, writtenMax);
             camera->InterpDistance = Math.Clamp(camera->InterpDistance * ratio, writtenMin, writtenMax);
         }
         lastScale = scale;
+        lastZoomScale = zoomScale;
 
-        heightScale = configuration.CameraScaleHeight ? scale : 1f;
+        heightScale = configuration.CameraScaleHeight ? zoomScale : 1f;
         EnsureHook(camera);
         ApplyPivot();
     }
@@ -250,10 +257,11 @@ internal sealed unsafe class CameraFollow : IDisposable
             if (player == null)
                 return;
             var actor = (GameObject*)player.Address;
-            var head = HeadRestHeight((CharacterBase*)actor->DrawObject);
+            var draw = (CharacterBase*)actor->DrawObject;
+            var head = HeadRestHeight(draw);
             if (head <= Epsilon)
                 return;
-            var aim = head * AimRatio * pose * lastScale + plugin.Configuration.CameraHeightOffset * heightScale;
+            var aim = head * RacialScale.Read(draw) * AimRatio * pose * lastScale + plugin.Configuration.CameraHeightOffset * heightScale;
             if (float.IsNaN(aim) || float.IsInfinity(aim))
                 return;
             if (!pivotApplied)
@@ -284,7 +292,7 @@ internal sealed unsafe class CameraFollow : IDisposable
                 return;
             var actor = (GameObject*)player.Address;
             var scale = lastScale > Epsilon ? lastScale : (actor->Scale > Epsilon ? actor->Scale : 1f);
-            var aim = headRest * AimRatio * pose * scale;
+            var aim = headRest * RacialScale.Read((CharacterBase*)actor->DrawObject) * AimRatio * pose * scale;
             actor->CameraOffset.Y = aim;
             actor->CameraOffsetTarget.Y = aim;
         }
@@ -301,6 +309,15 @@ internal sealed unsafe class CameraFollow : IDisposable
             return true;
         var actor = (GameObject*)player.Address;
         return actor->DrawObject == null;
+    }
+
+    private static float LocalEdit()
+    {
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null)
+            return 1f;
+        var actor = (Character*)player.Address;
+        return RacialScale.Edit(actor, (CharacterBase*)actor->DrawObject);
     }
 
     private float HeadRestHeight(CharacterBase* draw)

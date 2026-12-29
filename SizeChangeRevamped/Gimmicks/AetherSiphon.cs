@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
+using Lumina.Excel.Sheets;
+using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace SizeChange.Gimmicks;
 
@@ -10,7 +12,6 @@ internal sealed class AetherSiphon
 {
     private const float ScanInterval = 0.25f;
     private const float KillRange = 30f;
-    private const int BossHpMultiple = 15;
     private const long VanishWindowMs = 3000;
 
     private readonly Plugin plugin;
@@ -148,6 +149,8 @@ internal sealed class AetherSiphon
             if (!dead)
             {
                 watch.MaxHp = npc.MaxHp;
+                watch.BaseId = npc.BaseId;
+                watch.FateId = FateOf(npc);
                 watch.Name = npc.Name.TextValue;
                 var targetsParty = TargetsParty(npc);
                 if (targetsParty)
@@ -187,8 +190,14 @@ internal sealed class AetherSiphon
     {
         if (!watch.Eligible)
             return;
-        var boss = IsBoss(player, watch.MaxHp);
-        Plugin.Logger.Debug("Aether siphon {Kind} {Name} hp {Hp} yours {Mine}", boss ? "boss" : "kill", watch.Name, watch.MaxHp, player.MaxHp);
+        var rank = RankOf(watch.BaseId);
+        var boss = IsBoss(rank, watch.FateId);
+        const string line = "Aether siphon {Kind} {Name} rank {Rank} base {Base} fate {Fate} hp {Hp} yours {Mine}";
+#if DEBUG
+        Plugin.Logger.Information(line, boss ? "boss" : "kill", watch.Name, rank, watch.BaseId, watch.FateId, watch.MaxHp, player.MaxHp);
+#else
+        Plugin.Logger.Debug(line, boss ? "boss" : "kill", watch.Name, rank, watch.BaseId, watch.FateId, watch.MaxHp, player.MaxHp);
+#endif
         if (siphonOn && (!configuration.AetherSiphonRequireTarget || watch.TargetedParty))
         {
             var percent = boss ? configuration.AetherSiphonBossPercent : configuration.AetherSiphonKillPercent;
@@ -219,12 +228,15 @@ internal sealed class AetherSiphon
             or BattleNpcSubKind.BNpcPart);
     }
 
-    private static bool IsBoss(IBattleChara player, uint enemyMaxHp)
-    {
-        if (!Plugin.DutyState.IsDutyStarted || player.MaxHp == 0)
-            return false;
-        return enemyMaxHp >= (long)player.MaxHp * BossHpMultiple;
-    }
+    // The game ranks its own enemies: 2 and 6 are bosses, hunt marks are 1, most others are 0.
+    private static bool IsBoss(byte rank, ushort fateId)
+        => Plugin.DutyState.IsDutyStarted && fateId == 0 && rank is 2 or 6;
+
+    private static byte RankOf(uint baseId)
+        => Plugin.Data.GetExcelSheet<BNpcBase>().GetRowOrDefault(baseId)?.Rank ?? 0;
+
+    private static unsafe ushort FateOf(IBattleNpc npc)
+        => ((GameObject*)npc.Address)->FateId;
 
     private bool TargetsParty(IBattleNpc npc)
     {
@@ -248,6 +260,8 @@ internal sealed class AetherSiphon
     private struct Watch
     {
         public uint MaxHp;
+        public uint BaseId;
+        public ushort FateId;
         public bool TargetedParty;
         public bool Eligible;
         public long SeenAt;
